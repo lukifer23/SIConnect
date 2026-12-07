@@ -120,13 +120,15 @@ import kotlinx.serialization.json.JsonObject
                     else EmptyState("You’re all caught up","Requests that need approval and agent suggestions will appear here.",R.drawable.ic_nav_activity)
                 }
                 if(state.pendingProposalCount>0) NavigationCard("${state.pendingProposalCount} agent suggestions","Review proposed follow-ups. They wait for you to accept.",onInbox,icon=R.drawable.ic_nav_activity)
-                state.pending.take(5).forEach {r->Panel {
+                state.pending.forEach {r->Panel {
                     StatusPill("Approval needed",StatusTone.ATTENTION)
                     Text(labels[r.agentId] ?: "Agent",style=MaterialTheme.typography.titleMedium)
                     Text(r.assessment?.summary ?: titles[r.capabilityId] ?: r.capabilityId,style=MaterialTheme.typography.bodyMedium)
                     Text("Expires ${time(r.approvalExpiresAtMs ?: r.expiresAtMs)}",style=MaterialTheme.typography.bodySmall)
                     Button(onClick={onReview(r)}) {Text("Review action")}
                 }}
+                if(state.waiting.total>state.pending.size) NavigationCard("${state.waiting.total-state.pending.size} more approvals waiting",
+                    "Oldest shown first. The rest are under Needs attention in Activity.",onActivity,icon=R.drawable.ic_nav_activity)
                 failedSchedules.take(3).forEach {a->
                     NavigationCard(a.label.ifBlank {"Automation needs attention"},a.scheduleState.lowercase().replace('_',' '),onAutomations,icon=R.drawable.ic_nav_automations)
                 }

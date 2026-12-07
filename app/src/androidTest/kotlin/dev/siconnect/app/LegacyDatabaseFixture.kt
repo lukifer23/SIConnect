@@ -2,7 +2,7 @@ package dev.siconnect.app
 
 import android.database.sqlite.SQLiteDatabase
 
-/** Reconstruct actual v10 tables, removing all later retention/schedule columns and indexes.
+/** Reconstruct actual v10 tables, removing all later retention/schedule/outcome columns and indexes.
  * Explicit copies preserve original rows/JSON and work without SQLite DROP COLUMN support. */
 internal fun SQLiteDatabase.removeExecutionRetentionSchema() {
     beginTransaction()
@@ -15,6 +15,17 @@ internal fun SQLiteDatabase.removeExecutionRetentionSchema() {
         execSQL("ALTER TABLE legacy_agents RENAME TO agents")
         execSQL("CREATE INDEX agents_credential ON agents(token_sha256)")
         execSQL("DROP INDEX requests_agent_history")
+        // Requests had no outcome projection before v17.
+        execSQL("""CREATE TABLE legacy_requests (request_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, idempotency_key TEXT,
+            capability_id TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL, parent_request_id TEXT, json TEXT NOT NULL)""")
+        execSQL("INSERT INTO legacy_requests SELECT request_id,agent_id,idempotency_key,capability_id,state,created_at,updated_at,parent_request_id,json FROM requests")
+        execSQL("DROP TABLE requests");execSQL("ALTER TABLE legacy_requests RENAME TO requests")
+        execSQL("CREATE UNIQUE INDEX requests_idem ON requests(agent_id, idempotency_key) WHERE idempotency_key IS NOT NULL")
+        execSQL("CREATE INDEX requests_state ON requests(state)")
+        execSQL("CREATE INDEX requests_updated ON requests(updated_at)")
+        execSQL("CREATE INDEX requests_history ON requests(updated_at DESC,request_id DESC)")
+        execSQL("CREATE INDEX requests_parent ON requests(parent_request_id) WHERE parent_request_id IS NOT NULL")
         // Strip later schedule projections first. A version reset alone leaves current columns
         // behind and tests a duplicate-ALTER failure rather than the historical upgrade.
         execSQL("CREATE TABLE legacy_automations (automation_id TEXT PRIMARY KEY,enabled INTEGER NOT NULL,next_run_at INTEGER,owner TEXT NOT NULL,json TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0)")

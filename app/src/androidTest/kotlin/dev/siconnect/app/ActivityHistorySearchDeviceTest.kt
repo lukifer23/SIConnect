@@ -54,4 +54,20 @@ class ActivityHistorySearchDeviceTest {
         assertTrue(store.historyPage(search="Friendly bot",matchingAgents=setOf("agent-a"),agentId="agent-b").isEmpty())
         assertEquals(6,store.historyPage(search=" ").size)
     }
+
+    @Test fun ownerReviewQueueDecodesOnlyEachAgentsOldestWaitingApprovals()=isolated {db,store->
+        for(agent in listOf("agent-a","agent-b")) repeat(40) {i->
+            assertTrue(store.insert(record("$agent-wait-${i.toString().padStart(2,'0')}",agent,"documents.write",RequestState.AWAITING_APPROVAL)
+                .copy(createdAtMs=1_000L+i)))
+        }
+        assertTrue(store.insert(record("agent-c-done",agent="agent-c")))
+        // Rows outside each agent's five oldest cannot be decoded; reading them would throw.
+        db.writableDatabase.execSQL("UPDATE requests SET json='unreadable-payload' WHERE request_id LIKE '%-wait-%' AND CAST(substr(request_id,-2) AS INTEGER)>=5")
+        val waiting=store.waitingApprovals(perAgent=5)
+        assertEquals(mapOf("agent-a" to 40,"agent-b" to 40),waiting.counts);assertEquals(80,waiting.total)
+        assertEquals((0..4).map {"agent-a-wait-0$it"},waiting.byAgent.getValue("agent-a").map {it.requestId})
+        assertEquals(listOf("agent-a-wait-00","agent-b-wait-00","agent-a-wait-01","agent-b-wait-01","agent-a-wait-02"),waiting.oldest(5).map {it.requestId})
+        db.writableDatabase.execSQL("UPDATE requests SET state='CANCELLED' WHERE state='AWAITING_APPROVAL'")
+        assertEquals(0,store.waitingApprovals().total)
+    }
 }

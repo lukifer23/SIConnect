@@ -14,8 +14,8 @@ android {
         applicationId = "dev.siconnect.app"
         minSdk = 31
         targetSdk = 37
-        versionCode = 36
-        versionName = "0.6.0-dev.28"
+        versionCode = 37
+        versionName = "0.6.0-dev.29"
         testInstrumentationRunner = if (providers.gradleProperty("installationCheckpoint").orNull == "true")
             "dev.siconnect.app.InstallationCheckpointInstrumentation" else "androidx.test.runner.AndroidJUnitRunner"
     }

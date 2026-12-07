@@ -10,7 +10,9 @@ import kotlinx.coroutines.flow.*
 
 data class ControlCenterSnapshot(
     val revision:Int=0,val agents:List<AgentRecord> = emptyList(),
-    val recent:List<RequestSummary> = emptyList(),val pending:List<RequestRecord> = emptyList(),
+    val recent:List<RequestSummary> = emptyList(),
+    /** Bounded: each agent's five oldest waiting approvals and exact counts. Arguments of others are never loaded. */
+    val waiting:dev.siconnect.app.data.WaitingApprovals=dev.siconnect.app.data.WaitingApprovals(emptyMap(),emptyMap()),
     val reminders:List<ReminderSummary> = emptyList(),val automations:List<AutomationSummary> = emptyList(),
     val capabilities:List<CapabilityStatus> = emptyList(),val error:String?=null,
     val semanticEnabledInSettings:Boolean=false,
@@ -20,7 +22,9 @@ data class ControlCenterSnapshot(
     val latestByAgent:Map<String,RequestSummary> = emptyMap(),
     val remoteActionsEnabled: Boolean = true,
     val countdowns:List<dev.siconnect.app.automation.RunningCountdown> = emptyList(),
-)
+) {
+    val pending:List<RequestRecord> get()=waiting.oldest(5)
+}
 
 /** One retained metadata projection. No shell output is loaded to render overview screens. */
 class ControlCenterState(private val g:RuntimeGraph):ViewModel() {
@@ -44,7 +48,7 @@ class ControlCenterState(private val g:RuntimeGraph):ViewModel() {
             discoveryUpdates(dev.siconnect.app.notifications.NotificationCaptureService.connectionState))
             .onStart {g.registry.invalidateDiscovery();emit(Unit)}.conflate().collect {
                 try {mutable.value=ControlCenterSnapshot(mutable.value.revision+1,g.agents.all(),g.requests.recentSummaries(4),
-                    g.requests.listByStates(setOf(RequestState.AWAITING_APPROVAL)),
+                    g.requests.waitingApprovals(perAgent=5),
                     schedules.reminderPage(limit=3),
                     schedules.automationPage(limit=3,filter=AutomationFilter.ENABLED),g.registry.statuses(maxAgeMs=5_000),semanticEnabledInSettings=android.provider.Settings.Secure.getString(g.context.contentResolver,android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
                         .orEmpty().split(':').any {android.content.ComponentName.unflattenFromString(it)==android.content.ComponentName(g.context,dev.siconnect.app.accessibility.SemanticAccessibilityService::class.java)},

@@ -289,6 +289,25 @@ class SqlRequestStore(private val db: SIConnectDb) : RequestStore {
         if (states.isEmpty()) emptyList()
         else query("state IN (${states.joinToString(",") { "?" }})", states.map { it.name }.toTypedArray())
 
+    /**
+     * Owner review queue for overview screens: each agent's [perAgent] oldest waiting approvals and
+     * every agent's waiting count. Only those rows are decoded; the overall oldest [perAgent] are
+     * always among them. The engine's recovery paths keep using [listByStates].
+     */
+    fun waitingApprovals(perAgent: Int = 5): WaitingApprovals {
+        val r = db.readableDatabase
+        val counts = r.rawQuery("SELECT agent_id,count(*) FROM requests WHERE state=? GROUP BY agent_id",
+            arrayOf(RequestState.AWAITING_APPROVAL.name)).mapAll { it.getString(0) to it.getInt(1) }.toMap()
+        if (counts.isEmpty()) return WaitingApprovals(emptyMap(), emptyMap())
+        // rawQuery binds text, and SQLite orders every INTEGER below TEXT: the bound limit is inlined.
+        val limit = perAgent.coerceIn(1, 50)
+        val records = r.rawQuery("""SELECT json FROM (SELECT json,agent_id,created_at,request_id,
+                ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY created_at,request_id) AS position
+                FROM requests WHERE state=?) WHERE position<=$limit ORDER BY created_at,request_id""",
+            arrayOf(RequestState.AWAITING_APPROVAL.name)).mapAll { decode(it.getString(0)) }
+        return WaitingApprovals(records.groupBy { it.agentId }, counts)
+    }
+
     fun recent(limit: Int, states: Set<RequestState>? = null): List<RequestRecord> {
         val where = states?.let { s -> "state IN (${s.joinToString(",") { "?" }})" }
         return db.readableDatabase.query("requests", arrayOf("request_id"), where, states?.map { it.name }?.toTypedArray(),
@@ -438,6 +457,12 @@ class SqlRequestStore(private val db: SIConnectDb) : RequestStore {
         put("updated_at", r.updatedAtMs); put("parent_request_id", r.parentRequestId); put("outcome", outcomeProjection(r))
         put("json", AppJson.encodeToString(RequestRecord.serializer(), r))
     }
+}
+
+data class WaitingApprovals(val byAgent: Map<String, List<RequestRecord>>, val counts: Map<String, Int>) {
+    val total: Int get() = counts.values.sum()
+    /** The oldest waiting approvals across agents, oldest first. */
+    fun oldest(limit: Int): List<RequestRecord> = byAgent.values.flatten().sortedWith(compareBy({ it.createdAtMs }, { it.requestId })).take(limit)
 }
 
 /** Durable, bounded structured event log. Never pass secrets or message bodies into [Event.detail]. */

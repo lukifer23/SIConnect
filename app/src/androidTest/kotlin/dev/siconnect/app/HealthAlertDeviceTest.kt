@@ -56,9 +56,20 @@ class HealthAlertDeviceTest {
     }
     @Test fun installedCatalogDescriptionsFollowActualMetadata()=runBlocking {
         val g=context.graph;g.ready.await();val catalog=g.registry.statuses()
-        catalog.forEach {status->
-            val definition=SkillDefinition("fixture.catalog",1,"Fixture",steps=listOf(SkillStep("check",status.descriptor.id)))
-            val kind=BackgroundExecution.classify(definition,catalog)
+        val route={id:String,args:JsonObject->g.registry.get(id)?.assess(args)}
+        fun flow(id:String,args:JsonObject)=SkillDefinition("fixture.catalog",1,"Fixture",steps=listOf(SkillStep("check",id,args)))
+        val mixed=catalog.filter {it.descriptor.offersNativeBackgroundRoute()}.map {it.descriptor.id}.toSet()
+        assertEquals(setOf("clock.timer_start","clock.timer_cancel"),mixed)
+        // The installed capabilities' own assess() decides each fixed-input route; run-time inputs stay conditional.
+        val timerReady=catalog.first {it.descriptor.id=="clock.timer_start"}.availability.isExecutable
+        val background=if(timerReady) BackgroundExecution.Kind.BACKGROUND_ONLY else BackgroundExecution.Kind.PERMISSION_OR_BACKEND_DEPENDENT
+        assertEquals(background,BackgroundExecution.classify(flow("clock.timer_start",buildJsonObject {put("durationSeconds",60)}),catalog,route))
+        assertEquals(BackgroundExecution.Kind.MAY_REQUIRE_SCREEN,BackgroundExecution.classify(flow("clock.timer_start",buildJsonObject {put("packageName","com.example.clock")}),catalog,route))
+        assertEquals(BackgroundExecution.Kind.DEPENDS_ON_INPUTS,BackgroundExecution.classify(flow("clock.timer_start",buildJsonObject {put("packageName","\${input.clock}")}),catalog,route))
+        assertEquals(background,BackgroundExecution.classify(flow("clock.timer_cancel",buildJsonObject {put("timerId","countdown:fixture")}),catalog,route))
+        assertEquals(BackgroundExecution.Kind.MAY_REQUIRE_SCREEN,BackgroundExecution.classify(flow("clock.timer_cancel",buildJsonObject {put("timerId","external:fixture")}),catalog,route))
+        catalog.filterNot {it.descriptor.id in mixed}.forEach {status->
+            val kind=BackgroundExecution.classify(flow(status.descriptor.id,JsonObject(emptyMap())),catalog,route)
             when(status.descriptor.interaction) {
                 InteractionMode.SCREEN->assertEquals(BackgroundExecution.Kind.REQUIRES_FOREGROUND_SCREEN,kind)
                 InteractionMode.MAY_OPEN_SCREEN->assertEquals(BackgroundExecution.Kind.MAY_REQUIRE_SCREEN,kind)

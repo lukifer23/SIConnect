@@ -108,7 +108,7 @@ import dev.siconnect.core.*
         Text("Identity …${a.grant.agentId.takeLast(8)}",style=MaterialTheme.typography.bodySmall)
     }
     if(!a.grant.revoked) FullControlCard(a,botDisplayName(a,state.agents),usable,fullControl,busy,
-        state.pending.filter {it.agentId==a.grant.agentId},state.capabilities.associate {it.descriptor.id to it.descriptor.title},onFullControl)
+        state.waiting.byAgent[a.grant.agentId].orEmpty(),state.waiting.counts[a.grant.agentId] ?: 0,state.capabilities.associate {it.descriptor.id to it.descriptor.title},onFullControl)
     if(!a.grant.revoked && !fullControl && a.fullAccessPreviousGrant!=null) Panel {
         Text("An earlier broad-access profile is saved. Enable Full control above to upgrade it, or restore your custom permissions before editing individual options.",style=MaterialTheme.typography.bodyMedium)
         OutlinedButton(onClick={onFullControl(a,false)},enabled=!busy) {Text("Restore custom access")}
@@ -293,7 +293,7 @@ import dev.siconnect.core.*
 }
 /** The checked state comes only from the saved AgentRecord, never an optimistic local toggle. */
 @Composable private fun FullControlCard(a:AgentRecord,label:String,usable:Boolean,enabled:Boolean,busy:Boolean,
-    pending:List<RequestRecord>,capabilityTitles:Map<String,String>,onChange:(AgentRecord,Boolean)->Unit) {
+    pending:List<RequestRecord>,waitingCount:Int,capabilityTitles:Map<String,String>,onChange:(AgentRecord,Boolean)->Unit) {
     var review by rememberSaveable(a.grant.agentId) {mutableStateOf(false)}
     Card(colors=CardDefaults.cardColors(containerColor=if(enabled) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow)) {
         Column(Modifier.fillMaxWidth().padding(20.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
@@ -320,7 +320,7 @@ import dev.siconnect.core.*
             Text("This includes sending messages, deleting content, installing or removing apps, and changing settings. Grant this only to an agent you trust.")
             Text("Authenticate once on this phone. This choice has no expiry and remains saved until you disable it or revoke this agent. Turning it off restores its previous custom permissions and expiry. Android’s own fingerprint/PIN, permission and app sign-in prompts, and protected owner controls still apply.",style=MaterialTheme.typography.bodySmall)
             HorizontalDivider()
-            Text("Waiting requests · ${pending.size}",style=MaterialTheme.typography.titleMedium)
+            Text("Waiting requests · $waitingCount",style=MaterialTheme.typography.titleMedium)
             Text("Eligible requests already waiting for this agent will continue under the new profile. Expired or unavailable requests will not be restarted.",style=MaterialTheme.typography.bodyMedium)
             if(pending.isEmpty()) Text("No requests are currently waiting for this agent.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
             pending.take(5).forEach {request->
@@ -331,7 +331,7 @@ import dev.siconnect.core.*
                     }
                 }
             }
-            if(pending.size>5) Text("${pending.size-5} more waiting requests for this agent.",style=MaterialTheme.typography.bodySmall)
+            if(waitingCount>pending.size) Text("${waitingCount-pending.size} more waiting requests for this agent.",style=MaterialTheme.typography.bodySmall)
 
         }},confirmButton={Button(onClick={review=false;onChange(a,true)},enabled=!a.grant.revoked && !busy) {Text("Authenticate and enable")}},
         dismissButton={TextButton(onClick={review=false},enabled=!busy) {Text("Keep custom access")}})
