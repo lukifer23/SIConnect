@@ -81,7 +81,7 @@ class RuntimeGraph(val context: Context) {
             if(agents.get("local-automation")==null) agents.put(AgentRecord(AgentGrant("local-automation","Local automations",scopes=listOf("device.*","alarms.next","weather.forecast","notifications.post"),autoApproveUpTo=RiskClass.LOW_IMPACT),"",System.currentTimeMillis(),tokenHint="scheduler only"))
         },
         StartupStep("screen_ownership","Recover screen ownership",true) {ui.recover()},
-        StartupStep("backend","Observe selected device control",false) {privileged.refresh()},
+        StartupStep("backend","Observe selected device control",false,admission=true) {privileged.refresh()},
         StartupStep("executions","Reconcile interrupted executions",true) {engine.recover();runner.prepareRecovery()},
         StartupStep("workflow_defaults","Check built-in workflows",false) {
             if(!skills.exists(dev.siconnect.app.automation.AutomationTemplates.HEALTH_SKILL)) skills.install(dev.siconnect.app.automation.AutomationTemplates.health())
@@ -90,7 +90,9 @@ class RuntimeGraph(val context: Context) {
         StartupStep("audit_history","Maintain diagnostic history",false) {events.trim(System.currentTimeMillis()-settings.eventRetentionDays*86_400_000L)},
         StartupStep("saved_automations","Restore saved automation dispatch",false) {scheduler.restore()},
         StartupStep("saved_reminders","Restore saved reminder dispatch",false) {reminders.restore()},
-    ))
+    )) {stage -> android.util.Log.i("SIConnect","startup stage ${stage.id} ${stage.state} ${(stage.completedAtMs ?: 0)-(stage.attemptedAtMs ?: 0)} ms")}
+    /** Saved schedules and reminders were reconciled once in this process (successfully or with a recorded failure). */
+    val restored: Deferred<Unit>
     private val recovery = RuntimeRecovery { stage, error ->
         android.util.Log.e("SIConnect", "$stage deferred: ${error.javaClass.simpleName}")
     }
@@ -115,7 +117,15 @@ class RuntimeGraph(val context: Context) {
             startup.start()
             if (BuildConfig.DEBUG) { local = LocalEndpoint(this@RuntimeGraph).also { it.start() } }
             updateStartupHealth()
+            android.util.Log.i("SIConnect","startup admission ready ${processAgeMs()} ms after process start")
             bootstrap.recoverIfEnabled()
+        }
+        // Restoration re-reads each identity under its own lock and never blocks request admission or the gateway.
+        restored = scope.async {
+            ready.await()
+            startup.restore()
+            updateStartupHealth()
+            android.util.Log.i("SIConnect","startup restoration finished ${processAgeMs()} ms after process start")
         }
         scope.launch {
             ready.await()
@@ -135,10 +145,12 @@ class RuntimeGraph(val context: Context) {
                 recovery.run("Proposal reconciliation") {proposals.onRequest(record)}
                 if (record.state.isTerminal) {
                     recovery.run("Reminder reconciliation") {reminders.onRequestUpdated(record)}
+                    // Workflow children carry their run ID as parentRequestId; other requests decode nothing.
+                    // The periodic sweep below remains the backstop for a dropped update.
                     recovery.run("Workflow lookup") {
-                        skillRuns.active().filter {it.pendingRequestId==record.requestId}.forEach {run ->
-                            workflowDispatch.submit(run.runId)
-                        }
+                        record.parentRequestId?.let(skillRuns::get)
+                            ?.takeIf {it.pendingRequestId==record.requestId && it.state in ACTIVE_WORKFLOW_STATES}
+                            ?.let {workflowDispatch.submit(it.runId)}
                     }
                 }
             }
@@ -180,6 +192,8 @@ class RuntimeGraph(val context: Context) {
         scope.launch {ready.await();shizuku.status.collect {gateway.refreshCatalog()}}
         ready.invokeOnCompletion { e -> if (e != null) health.value = "Startup failed: ${e.javaClass.simpleName}" }
     }
+    private companion object { val ACTIVE_WORKFLOW_STATES=setOf(SkillState.READY,SkillState.RUNNING,SkillState.AWAITING_APPROVAL) }
+    internal fun processAgeMs()=android.os.SystemClock.elapsedRealtime()-android.os.Process.getStartElapsedRealtime()
     internal fun updateStartupHealth() {
         val failed=startup.stages.value.count {it.state in setOf("FAILED","INTERRUPTED")}
         health.value="Ready — SQLite schema ${SIConnectDb.VERSION}"+if(failed>0) " · $failed startup tasks need attention" else ""

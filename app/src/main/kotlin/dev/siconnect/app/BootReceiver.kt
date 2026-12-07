@@ -12,6 +12,15 @@ class BootReceiver : BroadcastReceiver() {
             dev.siconnect.app.transport.ConnectionService.restoreOwnerEnabled(c.graph)
         }
         val pending=goAsync()
-        c.graph.scope.launch { try { c.graph.ready.await(); c.graph.scheduler.restore(); if(i.action in setOf(Intent.ACTION_TIME_CHANGED,Intent.ACTION_TIMEZONE_CHANGED)) c.graph.scheduler.clockChanged(); c.graph.reminders.restore() } finally { pending.finish() } }
+        c.graph.scope.launch { try {
+            // Boot and package replacement always start a new process whose startup restores saved
+            // dispatch once; repeating it here only doubled the work. Clock and exact-alarm permission
+            // changes can arrive in a long-lived process, so they reconcile again after that restoration.
+            c.graph.restored.await()
+            if(i.action in setOf(Intent.ACTION_BOOT_COMPLETED,Intent.ACTION_MY_PACKAGE_REPLACED)) return@launch
+            c.graph.scheduler.restore()
+            if(i.action in setOf(Intent.ACTION_TIME_CHANGED,Intent.ACTION_TIMEZONE_CHANGED)) c.graph.scheduler.clockChanged()
+            c.graph.reminders.restore()
+        } finally { pending.finish() } }
     }
 }

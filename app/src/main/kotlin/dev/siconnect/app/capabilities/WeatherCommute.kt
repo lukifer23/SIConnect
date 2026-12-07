@@ -17,6 +17,30 @@ data class WeatherCommutePlan(
     val remindRain: Boolean, val exactReminder: Boolean, val deduplicationKey: String,
 )
 
+/**
+ * One coordinate rule for forecasts and commute plans. A supplied latitude and longitude are used
+ * together. Exactly one supplied value is rejected rather than paired with half of the saved location.
+ * With neither, the owner-saved pair is used only when both of its values are present.
+ */
+object WeatherLocation {
+    const val REQUIRED_MESSAGE="Supply latitude and longitude together, or configure the weather location on the phone. This tool does not read current GPS, and a missing location does not mean the phone is disconnected."
+    fun resolve(args:JsonObject,savedLatitude:Double?,savedLongitude:Double?):Pair<Double,Double> {
+        fun value(key:String)=args[key]?.takeUnless {it is JsonNull}?.let {
+            (it as? JsonPrimitive)?.takeUnless {p->p.isString}?.doubleOrNull ?: throw CapabilityException("INVALID_LOCATION","$key must be a number",noSideEffects=true)
+        }
+        val lat=value("latitude");val lon=value("longitude")
+        val pair=when {
+            lat!=null && lon!=null -> lat to lon
+            lat!=null || lon!=null -> throw CapabilityException("INVALID_LOCATION","Supply latitude and longitude together; one supplied coordinate is never combined with the saved location",noSideEffects=true)
+            savedLatitude!=null && savedLongitude!=null -> savedLatitude to savedLongitude
+            else -> throw CapabilityException("LOCATION_REQUIRED",REQUIRED_MESSAGE,noSideEffects=true)
+        }
+        if(!pair.first.isFinite() || !pair.second.isFinite() || pair.first !in -90.0..90.0 || pair.second !in -180.0..180.0)
+            throw CapabilityException("INVALID_LOCATION","Coordinates are outside supported bounds",noSideEffects=true)
+        return pair
+    }
+}
+
 /** Pure planning/branching. Production SkillDefinition obtains its forecast from weather.forecast. */
 object WeatherCommute {
     val inputs = objectSchema {
@@ -44,12 +68,7 @@ object WeatherCommute {
     fun plan(config:JsonObject, evaluatedAtMs:Long, nextAlarmMs:Long?, defaultLatitude:Double?=null,
              defaultLongitude:Double?=null):WeatherCommutePlan {
         if(Schema.validate(inputs,config).isNotEmpty()) throw CapabilityException("INVALID_ARGUMENT","Invalid commute inputs")
-        val lat=config["latitude"]?.jsonPrimitive?.doubleOrNull ?: defaultLatitude
-            ?: throw CapabilityException("LOCATION_REQUIRED","Configure weather location or supply latitude/longitude")
-        val lon=config["longitude"]?.jsonPrimitive?.doubleOrNull ?: defaultLongitude
-            ?: throw CapabilityException("LOCATION_REQUIRED","Configure weather location or supply latitude/longitude")
-        if(!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0)
-            throw CapabilityException("INVALID_LOCATION","Coordinates are outside supported bounds")
+        val (lat,lon)=WeatherLocation.resolve(config,defaultLatitude,defaultLongitude)
         val zone=ZoneId.of(config.str("timezone")); val today=Instant.ofEpochMilli(evaluatedAtMs).atZone(zone).toLocalDate()
         val date=config["targetDate"]?.jsonPrimitive?.content?.let(LocalDate::parse) ?: today.plusDays(1)
         if(date<today || date>today.plusDays(6)) throw CapabilityException("FORECAST_WINDOW_UNAVAILABLE","Commute target must be within the next seven local dates")

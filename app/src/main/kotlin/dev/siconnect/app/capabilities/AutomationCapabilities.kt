@@ -78,9 +78,26 @@ fun registerAutomationCapabilities(g: RuntimeGraph) {
             text=a["text"]?.jsonPrimitive?.content ?: r.text,exact=a["exact"]?.jsonPrimitive?.booleanOrNull ?: r.exact)
         AppJson.encodeToJsonElement(Reminder.serializer(),g.reminders.put(updated))
     }
-    register("reminders.list",objectSchema(),RiskClass.READ_ONLY,
-        description="List SIConnect reminders owned by the authenticated calling agent, including terminal history. This does not enumerate other agents' reminders, Clock alarms or every reminder on the phone. Check each returned state and delivery time before describing pending reminders.") { _,ctx ->
-        JsonArray(g.reminders.all().filter { it.agentId==ctx.agentId || ctx.agentId=="local-owner" }.map { AppJson.encodeToJsonElement(Reminder.serializer(),it) })
+    register("reminders.list",objectSchema {
+        string("view","Omit for the legacy complete list. UPCOMING: scheduled, blocked, firing, awaiting approval or cancelling, soonest first. HISTORY: delivered, cancelled, failed, missed or unknown, newest first.",enum=listOf("UPCOMING","HISTORY"))
+        integer("limit","Page size for a view; default 25",min=1,max=100)
+        string("cursor","nextCursor from the previous page of the same view",maxLength=600)
+    },RiskClass.READ_ONLY,
+        description="List SIConnect reminders and countdowns owned by the authenticated calling agent. This does not enumerate other agents' reminders, Clock alarms or every reminder on the phone. Prefer view=UPCOMING for pending reminders and view=HISTORY for past outcomes; each returns {view,reminders,nextCursor} and nextCursor is present only when another page exists. Without view, the complete legacy array including all terminal history is returned. Check each state and delivery time before describing a reminder as pending.") { a,ctx ->
+        val agent=ctx.agentId.takeUnless {it=="local-owner"}
+        val view=a["view"]?.jsonPrimitive?.content?.let(dev.siconnect.app.automation.ReminderView::valueOf)
+        if(view==null) {
+            if("limit" in a || "cursor" in a) throw CapabilityException("INVALID_ARGUMENT","limit and cursor require view=UPCOMING or view=HISTORY",noSideEffects=true)
+            JsonArray(g.reminders.owned(agent).map { AppJson.encodeToJsonElement(Reminder.serializer(),it) })
+        } else {
+            val cursor=a["cursor"]?.jsonPrimitive?.content?.let {dev.siconnect.app.automation.ReminderCursor.decode(it,view)}
+            val page=g.reminders.page(agent,view,a.long("limit",25).toInt(),cursor)
+            buildJsonObject {
+                put("view",view.name)
+                put("reminders",JsonArray(page.reminders.map {AppJson.encodeToJsonElement(Reminder.serializer(),it)}))
+                page.next?.let {put("nextCursor",it.encode())}
+            }
+        }
     }
     register("reminders.cancel",objectSchema { string("id","Reminder ID",true,maxLength=200) },RiskClass.LOW_IMPACT) { a,ctx ->
         val r=owned(a.str("id"),ctx)
@@ -88,7 +105,7 @@ fun registerAutomationCapabilities(g: RuntimeGraph) {
     }
     val http=OkHttpClient.Builder().callTimeout(20,TimeUnit.SECONDS).build()
     g.registry.register(object : Capability {
-        override val descriptor=CapabilityDescriptor("weather.forecast",title="Open-Meteo forecast",description="Forecast for one coordinate point, not an entire commute route or live traffic. Omitted coordinates use owner-configured weather settings; this tool does not obtain the phone's current GPS location. For a commute/date window provide targetDate (YYYY-MM-DD), timezone (IANA), startHour and endHour. Hourly accumulations use their actual preceding-hour intervals. Missing data is not zero. Forecast rain probability is not a guarantee about roads or future traffic. Without a date window, the legacy two-day summary is labeled FULL_RESPONSE.",
+        override val descriptor=CapabilityDescriptor("weather.forecast",title="Open-Meteo forecast",description="Forecast for one coordinate point, not an entire commute route or live traffic. Supply latitude and longitude together, or omit both to use the owner-configured weather location; this tool does not obtain the phone's current GPS location. For a commute/date window provide targetDate (YYYY-MM-DD), timezone (IANA), startHour and endHour. Hourly accumulations use their actual preceding-hour intervals. Missing data is not zero. Forecast rain probability is not a guarantee about roads or future traffic. Without a date window, the legacy two-day summary is labeled FULL_RESPONSE.",
             inputSchema=objectSchema {
                 number("latitude","Latitude",min=-90.0,max=90.0);number("longitude","Longitude",min=-180.0,max=180.0)
                 string("targetDate","Target local date YYYY-MM-DD",maxLength=10);string("timezone","IANA timezone; default device timezone",maxLength=100)
@@ -96,9 +113,7 @@ fun registerAutomationCapabilities(g: RuntimeGraph) {
             },backend=BackendKind.NETWORK,risk=RiskClass.READ_ONLY,interaction=InteractionMode.BACKGROUND)
         override fun availability()=Availability.IMPLEMENTED
         override suspend fun execute(args:JsonObject,ctx:ExecutionContext):CapabilityResult=withContext(Dispatchers.IO) {
-            val locationRequired="Supply weather coordinates or configure them locally; this forecast tool does not read current GPS. Missing coordinates do not mean the phone is disconnected."
-            val lat=args["latitude"]?.jsonPrimitive?.doubleOrNull ?: g.settings.weather.latitude ?: throw CapabilityException("LOCATION_REQUIRED",locationRequired)
-            val lon=args["longitude"]?.jsonPrimitive?.doubleOrNull ?: g.settings.weather.longitude ?: throw CapabilityException("LOCATION_REQUIRED",locationRequired)
+            val (lat,lon)=WeatherLocation.resolve(args,g.settings.weather.latitude,g.settings.weather.longitude)
             val zone=java.time.ZoneId.of(args["timezone"]?.jsonPrimitive?.content ?: java.time.ZoneId.systemDefault().id)
             val windowed=listOf("targetDate","startHour","endHour").any {it in args}
             val date=args["targetDate"]?.jsonPrimitive?.content ?: java.time.LocalDate.now(zone).toString()

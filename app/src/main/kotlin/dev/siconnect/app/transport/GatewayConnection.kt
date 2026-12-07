@@ -210,6 +210,7 @@ class GatewayConnection(private val g: RuntimeGraph) {
                                             helloRequests.tryEmit(Unit)
                                         }
                                         recordEvent(Event(System.currentTimeMillis(),eventType="gateway.connected",deviceId=g.settings.deviceId))
+                                        android.util.Log.i("SIConnect","gateway acknowledged ${g.processAgeMs()} ms after process start")
                                         g.settings.pendingPairing()?.let { pending ->
                                             ws.send(buildJsonObject {
                                                 put("type","pairing_check")

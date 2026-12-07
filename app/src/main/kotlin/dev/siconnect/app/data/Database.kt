@@ -196,9 +196,13 @@ class SIConnectDb(context: Context, name:String = "siconnect.db") : SQLiteOpenHe
                 BEGIN INSERT INTO agent_revocations(agent_id) SELECT NEW.agent_id
                     WHERE NOT EXISTS(SELECT 1 FROM agent_revocations WHERE agent_id=NEW.agent_id); END""")
         }
+        if (old < 17 && new >= 17) {
+            // Per-agent reminder history pages walk only that agent's rows in keyset order.
+            db.execSQL("CREATE INDEX reminders_agent_history ON reminders(created_by,fire_at,reminder_id)")
+        }
     }
 
-    companion object { const val VERSION = 16 }
+    companion object { const val VERSION = 17 }
 }
 
 /** Commits only when [block] completes; any exception (or non-local return path that throws) rolls back. */

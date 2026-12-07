@@ -15,7 +15,7 @@ class RuntimeStartupTest {
                 StartupStep("maintenance","Saved maintenance",false) {Files.writeString(missing,"completed")},
                 StartupStep("later","Unrelated stage",false) {Files.writeString(later,"ready")},
             ))
-            startup.start()
+            startup.start();startup.restore()
             assertEquals(listOf("READY","FAILED","READY"),startup.stages.value.map {it.state})
             assertEquals("ready",Files.readString(later));assertFalse(Files.exists(missing))
             Files.createDirectories(missing.parent)
@@ -53,10 +53,31 @@ class RuntimeStartupTest {
                 StartupStep("authority","Authority recovery",true) {Files.writeString(dir.resolve("authority"),"preserved")},
                 StartupStep("deferred","Deferred stage",false) {if(!complete) {entered.complete(Unit);awaitCancellation()} else Files.writeString(dir.resolve("result"),"done")},
             ))
-            val job=launch {startup.start()};entered.await();job.cancelAndJoin()
+            val job=launch {startup.start();startup.restore()};entered.await();job.cancelAndJoin()
             assertEquals("INTERRUPTED",startup.stages.value.last().state);assertFalse(Files.exists(dir.resolve("result")))
             complete=true;assertEquals(listOf("deferred"),startup.retryDeferred())
             assertEquals(1,startup.stages.value.first().attempts);assertEquals("done",Files.readString(dir.resolve("result")))
         } finally {dir.toFile().deleteRecursively()}
+    }
+
+    @Test fun restorationWaitsForAdmissionRunsOnceAndFailureStaysRetryable()=runBlocking {
+        val order=mutableListOf<String>();val reported=mutableListOf<String>();var failRestore=true
+        val startup=RuntimeStartup(listOf(
+            StartupStep("authority","Authority recovery",true) {order+="authority"},
+            StartupStep("backend","Observe backend",false,admission=true) {order+="backend"},
+            StartupStep("schedules","Restore schedules",false) {order+="schedules";if(failRestore) error("transient")},
+            StartupStep("reminders","Restore reminders",false) {order+="reminders"},
+        )) {stage -> reported+="${stage.id}:${stage.state}"}
+        try {startup.restore();fail("Restoration ran before admission")} catch(_:IllegalStateException) { }
+        startup.start()
+        assertEquals("Admission does not wait for restoration",listOf("authority","backend"),order)
+        assertEquals(listOf("READY","READY","PENDING","PENDING"),startup.stages.value.map {it.state})
+        assertTrue(startup.restore());assertFalse("Restoration is not repeated",startup.restore())
+        assertEquals(listOf("authority","backend","schedules","reminders"),order)
+        assertEquals(listOf("authority:READY","backend:READY","schedules:FAILED","reminders:READY"),reported)
+        failRestore=false
+        assertEquals(listOf("schedules"),startup.retryDeferred())
+        assertTrue(startup.stages.value.all {it.state=="READY"})
+        try {StartupStep("bad","Required later",true,admission=false) {};fail("Required work must gate admission")} catch(_:IllegalArgumentException) { }
     }
 }

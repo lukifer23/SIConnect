@@ -226,6 +226,8 @@ open class MainActivity: androidx.fragment.app.FragmentActivity() {
             review=withContext(Dispatchers.IO) { g.ready.await();reviewId?.let(g.requests::get) }
         }
         LaunchedEffect(Unit) { g.engine.recordUpdates.collect { record -> if(reviewId==record.requestId) review=record } }
+        // An open reminder reflects the stored record as its timer fires or a cancellation settles.
+        LaunchedEffect(Unit) { g.ready.await();g.reminders.updates.collect { id -> if(reminderId==id) reminder=withContext(Dispatchers.IO) {g.reminders.get(id)} } }
         LaunchedEffect(pending,permissionRevision) {
             if(intent.action=="dev.siconnect.app.SHOW_COUNTDOWNS") {
                 closeInspection();destination=Destination.HOME
@@ -556,10 +558,10 @@ open class MainActivity: androidx.fragment.app.FragmentActivity() {
         }) }
         reminder?.takeIf {reminderId==it.id}?.let { r -> AlertDialog(onDismissRequest={reminderId=null;reminder=null},title={Text(r.title)},
             text={Column(Modifier.heightIn(max=with(androidx.compose.ui.platform.LocalDensity.current) {androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.height.toDp()}*.6f).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)) {
-                if(r.countdownSeconds!=null) Text("SIConnect countdown · ${r.state.lowercase()}") else Text(r.text)
+                if(r.countdownSeconds==null) Text(r.text)
+                Text(dev.siconnect.app.automation.ReminderOutcome.describe(r),style=MaterialTheme.typography.titleSmall)
                 Text(java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,java.text.DateFormat.MEDIUM).format(java.util.Date(r.fireAtMs)))
                 Text(if(r.exact) "Precise timing through Android AlarmManager" else "Flexible timing through Android WorkManager")
-                r.error?.let {Text(it)}
                 if(reminderError.isNotBlank()) Text(reminderError,color=MaterialTheme.colorScheme.error)
             }},confirmButton={Column {
                 if(r.countdownSeconds!=null && r.state=="SCHEDULED") OutlinedButton(enabled=!busy,onClick={
@@ -567,7 +569,10 @@ open class MainActivity: androidx.fragment.app.FragmentActivity() {
                         val result=g.engine.submit(InvocationRequest(agentId="local-owner",capabilityId="reminders.cancel",
                             arguments=buildJsonObject {put("id",r.id)}),Origin.LOCAL_OWNER)
                         check(result.state==RequestState.SUCCEEDED) {result.errorMessage ?: "Could not cancel countdown"}
-                        reminderId=null;reminder=null;note="Countdown cancelled"
+                        // The cancel request succeeds even when the timer had already fired; report the stored outcome.
+                        val stored=g.reminders.get(r.id)
+                        if(stored?.state=="CANCELLED") {reminderId=null;reminder=null;note=dev.siconnect.app.automation.ReminderOutcome.afterCancel(stored)}
+                        else reminder=stored
                     }
                 }) {Text("Cancel countdown")}
                 if(r.countdownSeconds==null && r.state in setOf("SCHEDULED","BLOCKED") && (!r.exact || r.state=="BLOCKED")) Button(onClick={

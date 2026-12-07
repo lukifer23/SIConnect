@@ -8,16 +8,13 @@ class SqlSkillRunStore(private val db: SIConnectDb) : SkillRunStore {
         values(run), android.database.sqlite.SQLiteDatabase.CONFLICT_IGNORE) != -1L
     override fun get(runId: String): SkillExecution? = db.readableDatabase.storedJson("skill_runs","run_id",runId)
         ?.let {AppJson.decodeFromString(SkillExecution.serializer(),it)}
-    override fun update(run: SkillExecution, expectedRevision: Long): Boolean {
-        val w = db.writableDatabase; w.beginTransaction()
-        try {
-            val changed = w.update("skill_runs", values(run), "run_id=? AND revision=?", arrayOf(run.runId, expectedRevision.toString())) == 1
-            if (changed) run.steps.forEach { step -> w.insertWithOnConflict("step_results", null, ContentValues().apply {
-                put("run_id", run.runId); put("step_id", step.id); put("json", AppJson.encodeToString(StepOutcome.serializer(), step))
-            }, android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE) }
-            w.setTransactionSuccessful(); return changed
-        } finally { w.endTransaction() }
-    }
+    /**
+     * The run snapshot is the only durable source of step outcomes. Earlier builds also rewrote every
+     * step into `step_results` on each save (N²+N row writes for N steps) although nothing reads that
+     * table; legacy rows stay until retention removes them with their run.
+     */
+    override fun update(run: SkillExecution, expectedRevision: Long): Boolean =
+        db.writableDatabase.update("skill_runs", values(run), "run_id=? AND revision=?", arrayOf(run.runId, expectedRevision.toString())) == 1
     override fun active() = db.readableDatabase.query("skill_runs", arrayOf("run_id"), "state IN ('READY','RUNNING','AWAITING_APPROVAL')", null, null, null, null)
         .mapAll {it.getString(0)}.mapNotNull(::get)
     override fun cancellations() = db.readableDatabase.query("skill_runs",arrayOf("run_id"),"state = ?",arrayOf(SkillState.UNKNOWN_OUTCOME.name),null,null,null)

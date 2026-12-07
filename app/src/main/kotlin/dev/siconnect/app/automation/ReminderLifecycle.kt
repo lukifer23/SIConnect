@@ -10,7 +10,8 @@ import kotlinx.serialization.json.put
 
 internal interface ReminderStore {
     fun get(id: String): Reminder?
-    fun all(): List<Reminder>
+    /** Reminders in [ReminderLifecycle.ACTIONABLE] states after the (fireAtMs,id) keyset position, in that order. */
+    fun actionable(after: Reminder?, limit: Int): List<Reminder>
     fun insert(reminder: Reminder): Boolean
     fun update(previous: Reminder, next: Reminder): Boolean
 }
@@ -122,25 +123,43 @@ internal class ReminderLifecycle(
         return result.state
     }
 
-    suspend fun restore() {
-        store.all().forEach {snapshot -> lock(snapshot.id).withLock {
-            val r=store.get(snapshot.id) ?: return@withLock
-            when(r.state) {
-                "SCHEDULED","BLOCKED" -> {
-                    if(r.exact && !dispatch.canScheduleExact()) save(r,r.copy(state="BLOCKED",error="EXACT_PERMISSION_REQUIRED"))
-                    else if(remainingMs(r) < -6*60*60_000L) save(r,r.copy(state="MISSED",error="REMINDER_TOO_OLD"))
-                    else try {dispatch.schedule(r);if(r.state=="BLOCKED") save(r,r.copy(state="SCHEDULED",error=null))}
-                        catch(e:CancellationException) {throw e}
-                        catch(e:Exception) {save(r,r.copy(state="BLOCKED",error=e.javaClass.simpleName))}
+    /**
+     * Reconciles only actionable identities, a page at a time. Terminal history is never decoded, so
+     * retained reminders do not lengthen recovery. Each identity is re-read under its lock because
+     * a request may have changed it since the page was read. The keyset follows (fireAtMs,id), which
+     * restoration never changes, so a row leaving the actionable set cannot shift later pages.
+     */
+    suspend fun restore():Int {
+        var cursor:Reminder?=null;var examined=0
+        while(true) {
+            val page=store.actionable(cursor,RESTORE_PAGE)
+            page.forEach {snapshot -> examined++;lock(snapshot.id).withLock {
+                val r=store.get(snapshot.id) ?: return@withLock
+                when(r.state) {
+                    "SCHEDULED","BLOCKED" -> {
+                        if(r.exact && !dispatch.canScheduleExact()) save(r,r.copy(state="BLOCKED",error="EXACT_PERMISSION_REQUIRED"))
+                        else if(remainingMs(r) < -6*60*60_000L) save(r,r.copy(state="MISSED",error="REMINDER_TOO_OLD"))
+                        else try {dispatch.schedule(r);if(r.state=="BLOCKED") save(r,r.copy(state="SCHEDULED",error=null))}
+                            catch(e:CancellationException) {throw e}
+                            catch(e:Exception) {save(r,r.copy(state="BLOCKED",error=e.javaClass.simpleName))}
+                    }
+                    "FIRING","AWAITING_APPROVAL","CANCELLING" -> {
+                        val existing=delivery(r)
+                        val record=if(r.state=="CANCELLING") existing?.let {engine.cancel(it.requestId,"reminder cancellation recovery")} else existing
+                        if(record==null && r.state=="CANCELLING") save(r,r.copy(state="CANCELLED",error=null))
+                        else if(record?.state?.isTerminal==true) project(r,record)
+                        else dispatch.reconcileDelivery(r.id)
+                    }
                 }
-                "FIRING","AWAITING_APPROVAL","CANCELLING" -> {
-                    val existing=delivery(r)
-                    val record=if(r.state=="CANCELLING") existing?.let {engine.cancel(it.requestId,"reminder cancellation recovery")} else existing
-                    if(record==null && r.state=="CANCELLING") save(r,r.copy(state="CANCELLED",error=null))
-                    else if(record?.state?.isTerminal==true) project(r,record)
-                    else dispatch.reconcileDelivery(r.id)
-                }
-            }
-        } }
+            } }
+            if(page.size<RESTORE_PAGE) return examined
+            cursor=page.last()
+        }
+    }
+
+    companion object {
+        /** States restoration must reconcile. Everything else is retained history. */
+        val ACTIONABLE=dev.siconnect.app.data.ScheduleProjectionStore.ACTIVE_REMINDER_STATES
+        private const val RESTORE_PAGE=64
     }
 }

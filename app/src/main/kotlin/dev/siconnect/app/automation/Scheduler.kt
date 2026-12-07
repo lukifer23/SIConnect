@@ -310,7 +310,8 @@ class Scheduler(private val g: RuntimeGraph) {
             w.update("automation_runs",ContentValues().apply {
                 put("state",state.name);put("updated_at",now);put("error_code",error)
                 if(state.terminal) put("finished_at",previous?.get(1)?.toLongOrNull() ?: now) else putNull("finished_at")
-                result?.let {put("json",AppJson.encodeToString(SkillExecution.serializer(),it))}
+                // Reconciliation repeats after every workflow save; rewrite the snapshot only when SQLite saw a difference.
+                if(encoded!=null && previous?.get(2)!="1") put("json",encoded)
             },"run_id=?",arrayOf(runId))
             val current=get(snapshot.id)
             if(!snapshot.manualRun && current!=null && current.nextAtMs==snapshot.nextAtMs) {

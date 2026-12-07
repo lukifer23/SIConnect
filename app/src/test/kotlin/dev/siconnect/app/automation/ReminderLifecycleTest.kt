@@ -12,9 +12,16 @@ import java.util.concurrent.ConcurrentHashMap
 @OptIn(ExperimentalCoroutinesApi::class)
 class ReminderLifecycleTest {
     private class Store:ReminderStore {
-        val records=ConcurrentHashMap<String,Reminder>()
+        val records=ConcurrentHashMap<String,Reminder>();var pageReads=0;var rowsRead=0
         override fun get(id:String)=records[id]
-        override fun all()=records.values.toList()
+        /** Same contract as the SQLite query: actionable states only, (fireAtMs,id) keyset order. */
+        override fun actionable(after:Reminder?,limit:Int):List<Reminder> {
+            pageReads++
+            return records.values.filter {it.state in ReminderLifecycle.ACTIONABLE}
+                .sortedWith(compareBy({it.fireAtMs},{it.id}))
+                .filter {after==null || it.fireAtMs>after.fireAtMs || (it.fireAtMs==after.fireAtMs && it.id>after.id)}
+                .take(limit).also {rowsRead+=it.size}
+        }
         override fun insert(reminder:Reminder)=records.putIfAbsent(reminder.id,reminder)==null
         @Synchronized override fun update(previous:Reminder,next:Reminder):Boolean {
             if(records[previous.id]!=previous) return false
@@ -88,12 +95,15 @@ class ReminderLifecycleTest {
         f.create();f.due()
         val delivery=async {f.lifecycle.deliver("fixture")};runCurrent()
         assertEquals(1,f.posts)
-        assertEquals("CANCELLING",f.lifecycle.cancel("fixture").state)
+        val requested=f.lifecycle.cancel("fixture")
+        assertEquals("CANCELLING",requested.state)
+        assertFalse("An in-flight delivery is not reported as cancelled",ReminderOutcome.afterCancel(requested).contains("cancelled before"))
         release.complete(Unit);runCurrent()
         assertEquals(RequestState.UNKNOWN_OUTCOME,delivery.await())
         val unknown=f.store.get("fixture")!!
         assertEquals("UNKNOWN_OUTCOME",unknown.state)
         assertEquals(unknown,f.lifecycle.cancel("fixture"))
+        assertTrue(ReminderOutcome.afterCancel(unknown).startsWith("The alert may have been posted"))
         assertEquals(RequestState.UNKNOWN_OUTCOME,f.lifecycle.deliver("fixture"));assertEquals(1,f.posts)
     }
 
@@ -102,7 +112,26 @@ class ReminderLifecycleTest {
         val delivery=async {f.lifecycle.deliver("fixture")};runCurrent()
         assertEquals(RequestState.SUCCEEDED,delivery.await())
         val completed=f.store.get("fixture")!!
-        assertEquals(completed,f.lifecycle.cancel("fixture"));assertEquals(1,f.posts)
+        val late=f.lifecycle.cancel("fixture")
+        assertEquals(completed,late);assertEquals(1,f.posts)
+        assertEquals("Time was already up. The alert was posted.",ReminderOutcome.afterCancel(late))
+        // A second cancellation of an already-cancelled reminder keeps reporting the same stored outcome.
+        val g=Fixture(backgroundScope);g.create()
+        val first=g.lifecycle.cancel("fixture");assertEquals("Reminder cancelled",ReminderOutcome.afterCancel(first))
+        assertEquals(first,g.lifecycle.cancel("fixture"))
+    }
+
+    @Test fun restoreReadsOnlyActionableRowsAcrossPagesAndLeavesHistoryUntouched() = runTest {
+        val f=Fixture(backgroundScope)
+        // Large retained history from two agents plus a small active set spanning more than one page.
+        repeat(5_000) {i -> f.store.records["done-$i"]=Reminder("done-$i",f.now-i,"Done","History","agent-${i%2}",state=if(i%3==0) "CANCELLED" else "SUCCEEDED")}
+        repeat(70) {i -> f.store.records["live-$i"]=Reminder("live-$i",f.now+60_000,"Live","Active","agent-${i%2}")}
+        f.store.records["stuck"]=Reminder("stuck",f.now+60_000,"Stuck","Blocked","agent-0",state="BLOCKED",error="Old")
+        val history=f.store.records.filterKeys {it.startsWith("done-")}
+        assertEquals(71,f.lifecycle.restore())
+        assertEquals("Two pages of 64 at equal fire times, no repeats",71,f.store.rowsRead);assertEquals(2,f.store.pageReads)
+        assertEquals(71,f.dispatch.jobs.size);assertEquals("SCHEDULED",f.store.get("stuck")!!.state)
+        assertEquals(history,f.store.records.filterKeys {it.startsWith("done-")})
     }
 
     @Test fun cancellationBarrierPreventsDeliveryWhilePlatformCancellationIsStillPending() = runTest {

@@ -78,4 +78,24 @@ class WeatherCommuteTest {
         assertFalse(Conditions.eval(evening.`when`!!,benignScope));assertFalse(Conditions.eval(morning.`when`!!,benignScope))
         assertEquals("\${steps.plan.output.deduplicationKey}",evening.args.getValue("deduplicationKey").jsonPrimitive.content)
     }
+
+    @Test fun coordinatesAreResolvedOnlyAsAPair() {
+        fun args(vararg pairs:Pair<String,JsonElement>)=JsonObject(pairs.toMap())
+        fun code(block:()->Unit)=try {block();null} catch(e:CapabilityException) {assertTrue(e.noSideEffects);e.code}
+        val both=args("latitude" to JsonPrimitive(41.5),"longitude" to JsonPrimitive(-90.5))
+        assertEquals(41.5 to -90.5,WeatherLocation.resolve(both,10.0,20.0))
+        assertEquals("Neither supplied uses the saved pair",10.0 to 20.0,WeatherLocation.resolve(args(),10.0,20.0))
+        assertEquals("One supplied value is never mixed with the saved pair","INVALID_LOCATION",code {WeatherLocation.resolve(args("latitude" to JsonPrimitive(41.5)),10.0,20.0)})
+        assertEquals("INVALID_LOCATION",code {WeatherLocation.resolve(args("longitude" to JsonPrimitive(-90.5)),null,null)})
+        assertEquals("LOCATION_REQUIRED",code {WeatherLocation.resolve(args(),null,null)})
+        assertEquals("A half-saved location is not a location","LOCATION_REQUIRED",code {WeatherLocation.resolve(args(),10.0,null)})
+        assertEquals("INVALID_LOCATION",code {WeatherLocation.resolve(args("latitude" to JsonPrimitive(91.0),"longitude" to JsonPrimitive(0.0)),null,null)})
+        assertEquals("INVALID_LOCATION",code {WeatherLocation.resolve(args("latitude" to JsonPrimitive("41"),"longitude" to JsonPrimitive(0.0)),null,null)})
+        // Existing configured-coordinate commute journey is unchanged; a half-specified commute is rejected.
+        assertEquals(0.0,plan().latitude,0.0)
+        val half=buildJsonObject {put("latitude",41.5);put("timezone","America/Chicago");put("wakeTime","06:30");put("departureTime","08:00")}
+        assertEquals("INVALID_LOCATION",code {WeatherCommute.plan(half,evaluated,null,10.0,20.0)})
+        val saved=WeatherCommute.plan(buildJsonObject {put("timezone","America/Chicago");put("wakeTime","06:30");put("departureTime","08:00")},evaluated,null,10.0,20.0)
+        assertEquals(10.0 to 20.0,saved.latitude to saved.longitude)
+    }
 }

@@ -37,7 +37,7 @@ class ControlCenterState(private val g:RuntimeGraph):ViewModel() {
         }
         mutable.subscriptionCount.map {it>0}.distinctUntilChanged().collectLatest {visible ->
         if(!visible) return@collectLatest
-        merge(refreshes,g.settings.controls.map { Unit },g.engine.recordUpdates.map {Unit},g.runner.runUpdates.map {Unit},g.proposals.updates,
+        merge(refreshes,g.settings.controls.map { Unit },g.engine.recordUpdates.map {Unit},g.runner.runUpdates.map {Unit},g.reminders.updates.map {Unit},g.proposals.updates,
             discoveryUpdates(g.gateway.state),discoveryUpdates(g.privileged.directStatus),discoveryUpdates(g.shizuku.status),
             discoveryUpdates(dev.siconnect.app.accessibility.SemanticAccessibilityService.connectionState),
             discoveryUpdates(dev.siconnect.app.termux.TermuxBridge.get(g.context).updates),

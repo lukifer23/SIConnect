@@ -12,6 +12,9 @@ import dev.siconnect.app.graph
 import dev.siconnect.app.data.*
 import dev.siconnect.app.capabilities.Reminder
 import dev.siconnect.core.*
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
@@ -22,9 +25,14 @@ data class RunningCountdown(val id:String,val label:String,val deadlineElapsedMs
 /** One durable reminder identity, with explicitly selected exact or deferrable delivery. */
 class ReminderScheduler(private val g: RuntimeGraph) {
     private val table=JsonTable(g.db,"reminders","reminder_id")
+    private val records=ReminderRecords(g.db)
     private val am=g.context.getSystemService(AlarmManager::class.java)
-    fun all()=table.list().map { AppJson.decodeFromString(Reminder.serializer(),it) }
-    fun get(id: String)=table.get(id)?.let { AppJson.decodeFromString(Reminder.serializer(),it) }
+    private val changes=MutableSharedFlow<String>(extraBufferCapacity=64)
+    /** Reminder IDs after each committed state change, so an open view can re-read the stored record. */
+    val updates:SharedFlow<String> = changes.asSharedFlow()
+    fun get(id: String)=records.get(id)
+    fun owned(agent:String?)=records.owned(agent)
+    fun page(agent:String?,view:ReminderView,limit:Int,cursor:ReminderCursor?)=records.page(agent,view,limit,cursor)
     fun canScheduleExact()=am.canScheduleExactAlarms()
     private val notifications=g.context.getSystemService(NotificationManager::class.java)
     private fun bootCount()=android.provider.Settings.Global.getInt(g.context.contentResolver,android.provider.Settings.Global.BOOT_COUNT,-1)
@@ -85,10 +93,10 @@ class ReminderScheduler(private val g: RuntimeGraph) {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     private val lifecycle=ReminderLifecycle(object:ReminderStore {
         override fun get(id:String)=this@ReminderScheduler.get(id)
-        override fun all()=this@ReminderScheduler.all()
-        override fun insert(reminder:Reminder)=table.insertUnique(values(reminder))
-        override fun update(previous:Reminder,next:Reminder)=table.update(values(next),"reminder_id=? AND state=? AND revision=?",
-            arrayOf(previous.id,previous.state,previous.revision.toString()))==1
+        override fun actionable(after:Reminder?,limit:Int)=records.actionable(after,limit)
+        override fun insert(reminder:Reminder)=table.insertUnique(values(reminder)).also {if(it) changes.tryEmit(reminder.id)}
+        override fun update(previous:Reminder,next:Reminder)=(table.update(values(next),"reminder_id=? AND state=? AND revision=?",
+            arrayOf(previous.id,previous.state,previous.revision.toString()))==1).also {if(it) changes.tryEmit(next.id)}
     },g.engine,object:ReminderDispatch {
         override fun canScheduleExact()=this@ReminderScheduler.canScheduleExact()
         override suspend fun stop(reminder:Reminder) {
@@ -124,7 +132,7 @@ class ReminderScheduler(private val g: RuntimeGraph) {
     suspend fun createDeduplicated(r:Reminder)=lifecycle.put(r,deduplicate=true)
     suspend fun put(r:Reminder)=lifecycle.put(r)
     suspend fun cancel(id:String)=lifecycle.cancel(id)
-    suspend fun restore()=lifecycle.restore()
+    suspend fun restore():Int=lifecycle.restore()
     suspend fun onRequestUpdated(record:RequestRecord)=lifecycle.onRequestUpdated(record)
     suspend fun deliver(id:String):RequestState? {g.ready.await();return lifecycle.deliver(id)}
 }
