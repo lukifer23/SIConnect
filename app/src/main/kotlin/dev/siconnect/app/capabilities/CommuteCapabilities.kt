@@ -166,9 +166,11 @@ fun registerCommuteCapabilities(g:RuntimeGraph) {
     val location=DeviceLocation(g.context)
     val router=CommuteRouter(g)
     g.registry.register(object:Capability {
-        override val descriptor=CapabilityDescriptor("location.current",title="Current phone location",description="Fresh native Android fix with age, accuracy and precision. Requires Android location consent and may require SIConnect foreground; no saved weather point is substituted.",inputSchema=objectSchema(),backend=BackendKind.NATIVE,risk=RiskClass.READ_ONLY,interaction=InteractionMode.BACKGROUND)
+        override val descriptor=CapabilityDescriptor("location.current",title="Current phone location",description="Fresh native Android fix with age, accuracy and precision. Works in the background only when the owner allowed SIConnect location all the time; never open SIConnect on the owner's screen to obtain it. No saved weather point is substituted.",inputSchema=objectSchema(),backend=BackendKind.NATIVE,risk=RiskClass.READ_ONLY,interaction=InteractionMode.BACKGROUND)
         override fun availability()=if(location.permitted()) Availability.IMPLEMENTED else Availability.PERMISSION_REQUIRED
-        override fun availabilityDetail()="Allow location in SIConnect Settings; Android can require the app in foreground"
+        override fun availabilityDetail()=if(!location.permitted()) "Allow location for SIConnect in Android settings"
+            else if(!location.backgroundAllowed()) "Location is allowed only while SIConnect is open. For background use the owner chooses Allow all the time in Android Settings → Apps → SIConnect → Permissions → Location"
+            else "Allowed all the time; a fix still depends on signal"
         override suspend fun execute(args:JsonObject,ctx:ExecutionContext)=CapabilityResult(location.current(),BackendKind.NATIVE,"uid=${android.os.Process.myUid()}")
     })
     g.registry.register(object:Capability {

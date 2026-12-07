@@ -55,6 +55,7 @@ Use these when discovery advertises them; each still follows the phone's grants 
 - `system_recovery_status` reports what is actually bound and connected, as opposed to merely saved. Its `agent` section shows your own grant, expiry, shared-screen permission, automatic level and waiting approvals. `issues` names the reason a tool is unavailable, for example `WIRELESS_DEBUGGING_OFF` or `PHONE_LOCKED`. Check it before retrying something that failed for an access reason.
 
 Errors that mean "stop and report", not "retry differently":
+- `LOCATION_BACKGROUND_NOT_ALLOWED`: SIConnect has location only while it is open. Tell the owner they can choose **Allow all the time** for SIConnect's location permission. Never open SIConnect or any app on the owner's screen to get a fix.
 - `AGENT_REVOKED`: the owner revoked this agent.
 - `AGENT_BUSY`: this agent already has 8 calls in flight. Nothing was forwarded. You can still follow earlier calls with `requests_get` (`view: "STATE"`) or `requests_recent`. With `observationLane: true`, two of your lookups are already in flight; wait for one.
 - `APPROVAL_QUEUE_FULL`: this agent already has 20 actions waiting for the owner. Nothing ran and the owner was not notified. Follow the error message: it offers `requests_cancel` only when you may cancel without approval. Otherwise wait for the owner's review or for each request's `approvalExpiresAtMs`.
