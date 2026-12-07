@@ -44,7 +44,11 @@ The response exposes the exact `executionId`/child state and any retained native
 
 Receipts also carry `dispatchAttempted`, `callbackReceived` and `processStartObserved: false`. Stored `RUNNING` outcomes from earlier builds appear in Activity as "Launch receipt · no result seen".
 
-On December 6, `CodexLaunchDeviceTest` sent one bounded do-nothing prompt through the `nodeEntrypoint` route in a disposable workspace. The parent reported `DISPATCHED_NO_CALLBACK` correctly, but no callback arrived within 4.5 minutes. On this phone the direct-Node route has failed before on DNS/TLS (see below), so rerun it with `androidCompatibilityLauncher` before drawing conclusions.
+On December 6, `CodexLaunchDeviceTest` sent one bounded do-nothing prompt in a disposable workspace, by each route:
+- **`nodeEntrypoint`:** the parent reported `DISPATCHED_NO_CALLBACK` correctly. Termux's callback came 7 min 15 s later, with exit 1 and "error sending request". `termux_result` on the same execution ID then classified it as `PROCESS_FAILED`, without a second run.
+- **`androidCompatibilityLauncher`:** `PROCESS_EXITED` in 4.2 s, exit 0, `TURN_COMPLETED`.
+
+On this phone, use the compatibility launcher. The test prefers it when it is installed.
 
 ### Codex execution is separate from phone MCP access
 
