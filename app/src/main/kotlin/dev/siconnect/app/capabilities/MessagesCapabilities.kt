@@ -242,6 +242,8 @@ private class MessagesRecipe(private val g:RuntimeGraph,private val ctx:Executio
         val fulfilled=latestEdge && titleVerified && !incompleteScan && unmerged.isEmpty() && returned.size==requested &&
             returned.none {it.textMayBeTruncated || it.contentType=="VISIBLE_UNREADABLE_BUBBLE"} && stopReason=="REQUESTED_VISIBLE_COUNT_OBSERVED"
         return buildJsonObject {
+            // Owner history shows a partial read as partial rather than as a plain completed request.
+            put("outcome",when {fulfilled->"COMPLETE";stopChild!=null->"STOPPED_AT_CHILD_REQUEST";else->"PARTIAL"})
             put("source","GOOGLE_MESSAGES_PRIVATE_ACCESSIBILITY");put("packageName",MESSAGES_PACKAGE)
             put("requestedConversationLabel",label);put("observedThreadLabel",if(titleVerified) JsonPrimitive(label) else JsonNull)
             put("conversationMatchScope","EXACT_VISIBLE_LABEL_AND_THREAD_HEADER");put("contactIdentityVerified",false)

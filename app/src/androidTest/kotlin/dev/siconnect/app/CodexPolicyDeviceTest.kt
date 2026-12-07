@@ -34,7 +34,11 @@ class CodexPolicyDeviceTest {
         val childId=CodexLaunch.childRequestId(parent.requestId)
         try {
             val result=g.engine.submit(parent,Origin.REMOTE)
-            assertEquals(result.errorMessage,RequestState.SUCCEEDED,result.state)
+            // A denied child means Codex never ran: the parent fails with its structured receipt. A child
+            // awaiting approval yields a launch receipt that names what the owner must do.
+            assertEquals(result.errorMessage,if(needsApproval) RequestState.SUCCEEDED else RequestState.FAILED,result.state)
+            assertEquals(if(needsApproval) "AWAITING_OWNER_APPROVAL" else "NOT_LAUNCHED",result.result?.output?.jsonObject?.get("outcome")?.jsonPrimitive?.content)
+            if(!needsApproval) assertEquals("CODEX_NOT_LAUNCHED",result.errorCode)
             val child=requireNotNull(g.requests.get(childId))
             assertEquals(if(needsApproval) RequestState.AWAITING_APPROVAL else RequestState.DENIED,child.state)
             assertEquals(parent.requestId,child.parentRequestId);assertEquals(id,child.agentId);assertEquals("REMOTE",child.origin)

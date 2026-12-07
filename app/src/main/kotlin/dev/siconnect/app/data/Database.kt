@@ -199,6 +199,10 @@ class SIConnectDb(context: Context, name:String = "siconnect.db") : SQLiteOpenHe
         if (old < 17 && new >= 17) {
             // Per-agent reminder history pages walk only that agent's rows in keyset order.
             db.execSQL("CREATE INDEX reminders_agent_history ON reminders(created_by,fire_at,reminder_id)")
+            // Owner history labels a receipt (for example a Codex launch still running) without decoding results.
+            // Earlier records have no outcome and keep showing their request state.
+            db.execSQL("ALTER TABLE requests ADD COLUMN outcome TEXT")
+            db.execSQL("ALTER TABLE request_tombstones ADD COLUMN outcome TEXT")
         }
     }
 
@@ -216,9 +220,14 @@ inline fun <T> Cursor.mapAll(block: (Cursor) -> T): List<T> = use { c ->
 }
 
 /** Small history projection: listing activity never decodes potentially large shell output. */
-data class RequestSummary(val requestId:String,val agentId:String,val capabilityId:String,val state:RequestState,val createdAtMs:Long,val updatedAtMs:Long,val payloadExpired:Boolean=false)
+data class RequestSummary(val requestId:String,val agentId:String,val capabilityId:String,val state:RequestState,val createdAtMs:Long,val updatedAtMs:Long,val payloadExpired:Boolean=false,val outcome:String?=null)
 
-private const val SUMMARY_FIELDS = "request_id,agent_id,capability_id,state,created_at,updated_at"
+private const val SUMMARY_FIELDS = "request_id,agent_id,capability_id,state,created_at,updated_at,outcome"
+
+/** A composite capability's top-level result "outcome" (for example Codex launch phase), bounded for the projection. */
+internal fun outcomeProjection(r: RequestRecord): String? =
+    ((r.result?.output as? kotlinx.serialization.json.JsonObject)?.get("outcome") as? JsonPrimitive)
+        ?.takeIf { it.isString }?.content?.take(60)
 
 // One index lookup in each history table per saved remote identity.
 private fun agentHistoryCandidates(table: String, expired: Int) = """
@@ -294,7 +303,7 @@ class SqlRequestStore(private val db: SIConnectDb) : RequestStore {
 
     private fun readSummary(c: Cursor) = RequestSummary(
         c.getString(0), c.getString(1), c.getString(2), RequestState.valueOf(c.getString(3)),
-        c.getLong(4), c.getLong(5), c.getInt(6) == 1
+        c.getLong(4), c.getLong(5), c.getInt(7) == 1, if (c.isNull(6)) null else c.getString(6)
     )
 
     /** Distinct metadata only, for resolving owner-facing action titles during search. */
@@ -402,7 +411,7 @@ class SqlRequestStore(private val db: SIConnectDb) : RequestStore {
             w.insertOrThrow("request_tombstones",null,ContentValues().apply {
                 put("request_id",r.requestId);put("agent_id",r.agentId);put("idempotency_key",r.idempotencyKey)
                 put("capability_id",r.capabilityId);put("state",r.state.name);put("created_at",r.createdAtMs)
-                put("updated_at",r.updatedAtMs);put("json",AppJson.encodeToString(RequestRecord.serializer(),compact))
+                put("updated_at",r.updatedAtMs);put("outcome",outcomeProjection(r));put("json",AppJson.encodeToString(RequestRecord.serializer(),compact))
             })
             w.delete("requests","request_id=?",arrayOf(r.requestId))
             w.delete("request_transitions","request_id=?",arrayOf(r.requestId))
@@ -426,7 +435,7 @@ class SqlRequestStore(private val db: SIConnectDb) : RequestStore {
     private fun values(r: RequestRecord) = ContentValues().apply {
         put("request_id", r.requestId); put("agent_id", r.agentId); put("idempotency_key", r.idempotencyKey)
         put("capability_id", r.capabilityId); put("state", r.state.name); put("created_at", r.createdAtMs)
-        put("updated_at", r.updatedAtMs); put("parent_request_id", r.parentRequestId)
+        put("updated_at", r.updatedAtMs); put("parent_request_id", r.parentRequestId); put("outcome", outcomeProjection(r))
         put("json", AppJson.encodeToString(RequestRecord.serializer(), r))
     }
 }

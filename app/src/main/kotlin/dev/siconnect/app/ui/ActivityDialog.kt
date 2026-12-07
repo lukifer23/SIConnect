@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.conflate
 import dev.siconnect.core.RequestState
 import dev.siconnect.core.RequestRecord
 import dev.siconnect.core.Event
+import dev.siconnect.core.VerificationStatus
 import kotlinx.serialization.json.*
 
 /** Shared bounded history browser for full-screen and modal entry points. */
@@ -89,6 +90,7 @@ import kotlinx.serialization.json.*
                         Text(title(r.capabilityId),style=MaterialTheme.typography.titleMedium)
                         Text(labels[r.agentId] ?: "Unknown agent",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
                         StatusPill(actionStateLabel(r.state),requestTone(r.state))
+                        r.outcome?.let {Text(outcomeLabel(it),style=MaterialTheme.typography.labelLarge)}
                         if(r.payloadExpired) Text("Payload expired · outcome retained",style=MaterialTheme.typography.labelSmall)
                         Text(java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT,java.text.DateFormat.MEDIUM).format(java.util.Date(r.updatedAtMs)),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -114,6 +116,26 @@ import kotlinx.serialization.json.*
     }
 }
 
+/** Owner wording for a composite request's stored outcome; the request state alone can be a launch receipt. */
+internal fun outcomeLabel(outcome:String):String =
+    runCatching {dev.siconnect.app.termux.CodexPhase.valueOf(outcome).owner}.getOrElse {outcome.lowercase().replace('_',' ').replaceFirstChar {it.uppercase()}}
+
+/** A Termux callback committed to the journal; it never changes the original request's terminal state. */
+internal fun lateTermuxResult(journal:JsonObject):String? {
+    if(journal["callbackReceived"]?.jsonPrimitive?.booleanOrNull!=true) return null
+    val at=journal["callbackAtMs"]?.jsonPrimitive?.longOrNull?.let {java.text.DateFormat.getTimeInstance(java.text.DateFormat.MEDIUM).format(java.util.Date(it))}
+    val exit=journal["exitCode"]?.jsonPrimitive?.intOrNull
+    val ok=journal["commandSucceeded"]?.jsonPrimitive?.booleanOrNull==true
+    return "Termux reported later${at?.let {" at $it"} ?: ""}: "+(if(ok) "process exited 0" else "process failed${exit?.let {" (exit $it)"} ?: ""}")+". Requested effects are not verified."
+}
+
+private fun verificationLabel(v:VerificationStatus)=when(v) {
+    VerificationStatus.VERIFIED->"Verified on the phone"
+    VerificationStatus.NOT_VERIFIED->"Not verified"
+    VerificationStatus.FAILED->"Verification failed"
+    VerificationStatus.NOT_APPLICABLE->"No separate verification"
+}
+
 internal fun actionStateLabel(state:RequestState):String = when(state) {
     RequestState.SUCCEEDED -> "Completed"
     RequestState.DENIED -> "Blocked"
@@ -125,7 +147,7 @@ internal fun actionStateLabel(state:RequestState):String = when(state) {
 
 
 @Composable internal fun RequestDetails(record:RequestRecord,agentLabel:String,events:List<Event>,canReviewPermissions:Boolean,
-    busy:Boolean,onPermissions:()->Unit,onCancel:()->Unit,privateApp:String?=null,onAllowPrivateApp:()->Unit={}) {
+    busy:Boolean,onPermissions:()->Unit,onCancel:()->Unit,privateApp:String?=null,onAllowPrivateApp:()->Unit={},lateResult:String?=null) {
     val r=record
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(16.dp)) {
         StatusPill(actionStateLabel(r.state),requestTone(r.state))
@@ -138,6 +160,17 @@ internal fun actionStateLabel(state:RequestState):String = when(state) {
         }
         if(canReviewPermissions) OutlinedButton(onClick=onPermissions) {Text("Review agent permissions")}
         r.errorMessage?.let {Notice(it,true)}
+        r.result?.let {result->
+            val outcome=((result.output as? JsonObject)?.get("outcome") as? JsonPrimitive)?.takeIf {it.isString}?.content
+            if(outcome!=null || result.verification!=VerificationStatus.NOT_APPLICABLE) Panel {
+                Text("Outcome",style=MaterialTheme.typography.titleMedium)
+                outcome?.let {Text(outcomeLabel(it),style=MaterialTheme.typography.bodyLarge)}
+                Text(verificationLabel(result.verification)+(result.verificationDetail?.let {": $it"} ?: ""),style=MaterialTheme.typography.bodyMedium)
+                lateResult?.let {Text(it,style=MaterialTheme.typography.bodyMedium)}
+            }
+        }
+        if(r.result==null) lateResult?.let {Notice(it)}
+        r.parentRequestId?.let {parent->Text("Started by request $parent",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)}
         if(events.any {it.durationMs!=null} || r.state.isTerminal) Panel {
             Text("Timing",style=MaterialTheme.typography.titleMedium)
             if(r.state.isTerminal) Text("Saved request lifecycle: ${formatDuration(r.updatedAtMs-r.createdAtMs)}",style=MaterialTheme.typography.bodyMedium)

@@ -111,6 +111,12 @@ data class CapabilityResult(
     val verification: VerificationStatus = VerificationStatus.NOT_APPLICABLE,
     val verificationDetail: String? = null,
     val errorCode: String? = null,
+    /**
+     * With verification FAILED: the capability established that nothing it could change was
+     * changed (for example a composite whose only child never started). The request then ends
+     * FAILED with this structured result instead of UNKNOWN_OUTCOME.
+     */
+    val noSideEffects: Boolean = false,
 )
 
 @Serializable

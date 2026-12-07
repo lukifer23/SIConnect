@@ -404,7 +404,7 @@ class ExecutionEngine(
                         throw CapabilityException("INVALID_OUTPUT", "Backend result violates output schema")
                 }
                 val state = if (result.verification == VerificationStatus.FAILED) {
-                    if (mayHaveSideEffects(executing, capability))
+                    if (mayHaveSideEffects(executing, capability) && !result.noSideEffects)
                         RequestState.UNKNOWN_OUTCOME else RequestState.FAILED
                 } else RequestState.SUCCEEDED
                 transition(executing, state, "execution.finished", backend = result.backend.name,

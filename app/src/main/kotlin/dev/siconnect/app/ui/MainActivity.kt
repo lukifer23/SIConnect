@@ -316,6 +316,21 @@ open class MainActivity: androidx.fragment.app.FragmentActivity() {
             val privateLabel by produceState(privatePackage,privatePackage) {
                 value=privatePackage?.let {pkg->withContext(Dispatchers.IO) {runCatching {packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg,0)).toString()}.getOrDefault(pkg)}}
             }
+            // Termux can report after the core request stopped waiting. Show the journal's late
+            // callback on the original record instead of leaving "check outcome" unexplained.
+            val lateResult by produceState<String?>(null,r.requestId,r.state) {
+                val output=r.result?.output as? kotlinx.serialization.json.JsonObject
+                val executionId=when(r.capabilityId) {
+                    "termux.execute"->r.requestId.takeIf {r.state==RequestState.UNKNOWN_OUTCOME}
+                    "codex.execute"->(output?.get("executionId") as? kotlinx.serialization.json.JsonPrimitive)?.content
+                        ?.takeIf {output["outcome"]?.let {(it as? kotlinx.serialization.json.JsonPrimitive)?.content} in setOf("RUNNING","AWAITING_OWNER_APPROVAL")}
+                    else->null
+                } ?: return@produceState
+                val bridge=dev.siconnect.app.termux.TermuxBridge.get(g.context)
+                bridge.updates.collect {
+                    value=withContext(Dispatchers.IO) {runCatching {bridge.result(r.agentId,executionId)}.getOrNull()}?.let(::lateTermuxResult)
+                }
+            }
             key(r.requestId) {RequestDetails(r,labels[r.agentId] ?: "Agent",inspectedEvents,
                 r.state==RequestState.DENIED && r.policy?.rule in setOf("agent_scope","agent_denylist") && bots.any {it.grant.agentId==r.agentId},busy,
                 onPermissions={closeInspection();note="";selectedAgentId=r.agentId;destination=Destination.AGENTS},
@@ -323,7 +338,7 @@ open class MainActivity: androidx.fragment.app.FragmentActivity() {
                     val cancelled=g.engine.cancel(r.requestId,"local-owner")
                     withContext(Dispatchers.Main) {if(inspectedId==r.requestId) inspected=cancelled}
                     note="Cancellation requested. Review the recorded outcome before repeating the action."
-                }},{note=it})},privateApp=privateLabel,onAllowPrivateApp={
+                }},{note=it})},privateApp=privateLabel,lateResult=lateResult,onAllowPrivateApp={
                     val pkg=privatePackage
                     if(pkg!=null) {
                         val backend=g.privileged.kind

@@ -2,6 +2,9 @@ package dev.siconnect.app.capabilities
 
 import dev.siconnect.app.RuntimeGraph
 import dev.siconnect.app.termux.CodexLaunch
+import dev.siconnect.app.termux.CodexOutcome
+import dev.siconnect.app.termux.CodexPhase
+import dev.siconnect.app.termux.CodexReport
 import dev.siconnect.app.termux.TermuxBridge
 import dev.siconnect.app.termux.TermuxContract
 import dev.siconnect.core.*
@@ -17,7 +20,7 @@ fun registerCodexCapabilities(g:RuntimeGraph) {
         androidCompatibilityLauncher=args["androidCompatibilityLauncher"]?.jsonPrimitive?.content)
     g.registry.register(object:Capability {
         override val descriptor=CapabilityDescriptor("codex.execute",title="Run Codex noninteractively in Termux",
-            description="Start a fresh Codex exec run with an absolute workspace and a nonblank prompt argument. Choose exactly one launcher: nodeEntrypoint runs the existing npm JavaScript entry through fixed Termux Node; androidCompatibilityLauncher runs an explicitly selected local script through fixed Termux sh with the same Codex exec argv. Compatibility scripts may provide the owner's environment/DNS/proot setup; SIConnect does not choose, create, edit or independently verify a script or claim Android compatibility. The existing Termux login environment loads quietly and actual command JSONL stdout/stderr is preserved. Per-run approval_policy=never and danger-full-access avoid interactive approval/sandbox launches for this authorized workflow; Android UID/SELinux restrictions still apply. Existing CLI config/auth/profiles/rules/trusted hooks remain in effect. The launcher does not automatically login, globally reconfigure Codex, resume sessions or retry. This invokes a real same-agent termux.execute child: both capability scopes and the existing Termux arbitrary-shell policy are required; a child requiring approval is returned without approval bypass. Waits within the original deadline, then returns executionId for actual late termux.result retrieval. Native exit/callback or a turn.completed event is not proof of all requested external effects; bounded/truncated JSONL is reported as such.",
+            description="Start a fresh Codex exec run with an absolute workspace and a nonblank prompt argument. Choose exactly one launcher: nodeEntrypoint runs the existing npm JavaScript entry through fixed Termux Node; androidCompatibilityLauncher runs an explicitly selected local script through fixed Termux sh with the same Codex exec argv. Compatibility scripts may provide the owner's environment/DNS/proot setup; SIConnect does not choose, create, edit or independently verify a script or claim Android compatibility. The existing Termux login environment loads quietly and actual command JSONL stdout/stderr is preserved. Per-run approval_policy=never and danger-full-access avoid interactive approval/sandbox launches for this authorized workflow; Android UID/SELinux restrictions still apply. Existing CLI config/auth/profiles/rules/trusted hooks remain in effect. The launcher does not automatically login, globally reconfigure Codex, resume sessions or retry. This invokes a real same-agent termux.execute child: both capability scopes and the existing Termux arbitrary-shell policy are required; a child requiring approval is returned without approval bypass. Waits within the original deadline. outcome reports NOT_LAUNCHED (request FAILED, nothing ran), AWAITING_OWNER_APPROVAL or RUNNING (a launch receipt with a continuation), PROCESS_FAILED, PROCESS_EXITED or OUTCOME_UNKNOWN; codexReportedTurn repeats Codex's own final JSONL event. executionId supports late termux.result retrieval. Native exit/callback or a turn.completed event is not proof of all requested external effects; bounded/truncated JSONL is reported as such.",
             inputSchema=objectSchema {
                 string("nodeEntrypoint","Absolute Codex npm JavaScript entrypoint; exactly one of this or androidCompatibilityLauncher is required",maxLength=1024)
                 string("androidCompatibilityLauncher","Absolute owner-selected local compatibility script executed by Termux sh; mutually exclusive with nodeEntrypoint; compatibility is not assumed",maxLength=1024)
@@ -61,7 +64,24 @@ fun registerCodexCapabilities(g:RuntimeGraph) {
             val retained=try {TermuxBridge.get(g.context).result(ctx.agentId,childId)}
                 catch(error:CapabilityException) {if(error.code=="TERMUX_RESULT_NOT_FOUND") null else throw error}
             val output=retained ?: (child.result?.output as? JsonObject)
+            val outcome=CodexOutcome.classify(child,output)
+            val (verification,errorCode)=when {
+                outcome.phase==CodexPhase.NOT_LAUNCHED -> VerificationStatus.FAILED to "CODEX_NOT_LAUNCHED"
+                outcome.phase==CodexPhase.PROCESS_FAILED -> VerificationStatus.FAILED to "CODEX_PROCESS_FAILED"
+                outcome.phase==CodexPhase.OUTCOME_UNKNOWN -> VerificationStatus.FAILED to "CODEX_OUTCOME_UNKNOWN"
+                outcome.report==CodexReport.TURN_FAILED -> VerificationStatus.FAILED to "CODEX_REPORTED_FAILURE"
+                else -> VerificationStatus.NOT_VERIFIED to null
+            }
+            val detail=when(outcome.phase) {
+                CodexPhase.NOT_LAUNCHED -> "Termux child ${child.state.name.lowercase()}${child.errorCode?.let {" ($it)"} ?: ""}; Codex did not run"
+                CodexPhase.AWAITING_OWNER_APPROVAL -> "Launch receipt only: the Termux child is waiting for owner approval and has not run"
+                CodexPhase.RUNNING -> "Launch receipt only: Termux accepted the run; its exit was not observed before this request's deadline"
+                CodexPhase.PROCESS_FAILED -> "Codex process failed; changes it made before failing are not known"
+                CodexPhase.OUTCOME_UNKNOWN -> "Termux child ended without an observable process result"
+                CodexPhase.PROCESS_EXITED -> if(errorCode!=null) "Codex exited but reported a failed turn" else "Codex process exited 0; requested task effects are not independently verified"
+            }
             CapabilityResult(buildJsonObject {
+                put("outcome",outcome.phase.name);put("codexReportedTurn",outcome.report.name)
                 put("parentRequestId",ctx.requestId);put("executionId",childId);put("childRequestId",childId);put("childState",child.state.name)
                 put("awaitingApproval",child.state==RequestState.AWAITING_APPROVAL);put("nativeResult",output ?: JsonNull)
                 child.errorCode?.let {put("childErrorCode",it)};child.errorMessage?.let {put("childErrorMessage",it)}
@@ -70,10 +90,23 @@ fun registerCodexCapabilities(g:RuntimeGraph) {
                 put("androidCompatibilityVerified",false)
                 put("taskOutcomeVerified",false);put("phoneControlConnectionVerified",false);put("processTerminationVerified",false);put("doNotReplay",true)
                 put("phoneControlGuidance","This launches Codex in Termux. Using SIConnect phone tools from that Codex run requires its own configured MCP connection; this invocation does not pair a client or change credentials.")
-                put("nextStep",if(child.state==RequestState.AWAITING_APPROVAL) "Review the actual Termux child request through the existing owner approval flow"
-                    else "Read termux.result with this exact executionId for native output or late completion; never repeat an uncertain Codex run")
-            },BackendKind.NATIVE,output?.get("identity")?.jsonPrimitive?.content,
-                VerificationStatus.NOT_VERIFIED,"Real Termux child state and bounded native/JSONL observations; not independent task-effect verification")
+                when(outcome.phase) {
+                    CodexPhase.AWAITING_OWNER_APPROVAL -> putJsonObject("continuation") {
+                        put("tool","requests_get");putJsonObject("arguments") {put("requestId",childId)};put("doNotResubmitMutation",true)
+                        child.approvalExpiresAtMs?.let {put("approvalExpiresAtMs",it)}
+                    }
+                    CodexPhase.RUNNING -> putJsonObject("continuation") {
+                        put("tool","termux_result");putJsonObject("arguments") {put("executionId",childId)};put("doNotResubmitMutation",true)
+                    }
+                    else -> Unit
+                }
+                put("nextStep",when(outcome.phase) {
+                    CodexPhase.AWAITING_OWNER_APPROVAL -> "The owner must approve the Termux child on the phone. Poll requests_get for the child; never start another Codex run for this task"
+                    CodexPhase.NOT_LAUNCHED -> "Nothing ran. Fix the reported cause before starting a new request"
+                    else -> "Read termux_result with this exact executionId for native output or late completion; never repeat an uncertain Codex run"
+                })
+            },BackendKind.NATIVE,output?.get("identity")?.jsonPrimitive?.content,verification,detail,errorCode,
+                noSideEffects=outcome.phase==CodexPhase.NOT_LAUNCHED)
           } catch(error:CancellationException) {
             // Cancel only the exact owned child wait/approval; Termux exposes no
             // verified subprocess termination API and late callbacks stay retained.

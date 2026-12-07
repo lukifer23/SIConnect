@@ -82,4 +82,26 @@ class OutcomeIntegrityTest {
             assertEquals(RequestState.VALIDATED, store.get("fresh-validated")!!.state)
         } finally { scope.cancel() }
     }
+
+    @Test fun aStructuredFailureThatEstablishedNoEffectFailsWithItsResultInsteadOfBecomingUnknown() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            fun composite(id: String, none: Boolean) = object : Capability {
+                override val descriptor = CapabilityDescriptor(id, title = id, description = "composite", inputSchema = objectSchema(),
+                    backend = BackendKind.NATIVE, risk = RiskClass.LOW_IMPACT, sideEffects = listOf("launches a child"))
+                override fun availability() = Availability.IMPLEMENTED
+                override suspend fun execute(args: JsonObject, ctx: ExecutionContext) = CapabilityResult(
+                    kotlinx.serialization.json.buildJsonObject { put("outcome", kotlinx.serialization.json.JsonPrimitive("NOT_LAUNCHED")) },
+                    BackendKind.NATIVE, verification = VerificationStatus.FAILED, verificationDetail = "child denied", errorCode = "CHILD_NOT_LAUNCHED",
+                    noSideEffects = none)
+            }
+            val registry = CapabilityRegistry().apply { register(composite("test.none", true)); register(composite("test.maybe", false)) }
+            val engine = engine(registry, MemoryStore(), scope)
+            val failed = engine.submit(InvocationRequest(requestId = "n", agentId = "a", capabilityId = "test.none"))
+            assertEquals(RequestState.FAILED, failed.state)
+            assertEquals("CHILD_NOT_LAUNCHED", failed.errorCode)
+            assertNotNull(failed.result, "the structured receipt, including the child identity, is retained")
+            assertEquals(RequestState.UNKNOWN_OUTCOME, engine.submit(InvocationRequest(requestId = "m", agentId = "a", capabilityId = "test.maybe")).state)
+        } finally { scope.cancel() }
+    }
 }
