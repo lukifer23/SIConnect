@@ -50,12 +50,19 @@ data class AgentGrant(
     val fullControl: Boolean = false,
 )
 
+/**
+ * A possibly-screen capability whose trusted native implementation runs some argument sets entirely
+ * in the background (for example clock.timer_start with only a duration). Which route applies is
+ * decided per call by [Capability.assess] through [RiskAssessment.nativeBackgroundOnly].
+ */
+fun CapabilityDescriptor.offersNativeBackgroundRoute(): Boolean =
+    hasBackgroundRoute && backend == BackendKind.NATIVE && interaction == InteractionMode.MAY_OPEN_SCREEN
+
 /** Discovery exposes scope and definite screen restrictions. Argument-specific approvals stay in evaluate. */
 fun AgentGrant.discovers(descriptor: CapabilityDescriptor): Boolean =
     !revoked && !descriptor.ownerOnly && scopeDenial(descriptor.id) == null &&
         (allowSharedScreen || descriptor.interaction == InteractionMode.BACKGROUND ||
-            descriptor.interaction == InteractionMode.ISOLATED_SCREEN ||
-            (descriptor.hasBackgroundRoute && descriptor.backend == BackendKind.NATIVE && descriptor.interaction == InteractionMode.MAY_OPEN_SCREEN))
+            descriptor.interaction == InteractionMode.ISOLATED_SCREEN || descriptor.offersNativeBackgroundRoute())
 
 fun AgentGrant.includesInScope(id: String): Boolean = scopeDenial(id) == null
 

@@ -390,6 +390,9 @@ object Templates {
         else -> e
     }
 
+    /** True when [e] contains any template, so its value is known only when the step runs. */
+    fun isDynamic(e: JsonElement): Boolean = SkillValidator.refs(e).isNotEmpty()
+
     /** True when any template in [e] reads an earlier step's result rather than invoker input or time. */
     fun referencesStepOutput(e: JsonElement): Boolean = SkillValidator.refs(e).any { it.substringBefore('.') == "steps" }
 

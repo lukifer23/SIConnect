@@ -54,6 +54,8 @@ fun AutomationsScreen(g:RuntimeGraph,authenticate:(String,()->Unit,(String)->Uni
     var refresh by remember {mutableIntStateOf(0)}
     var resourcesRefresh by remember {mutableIntStateOf(0)}
     val projections=remember(g) {ScheduleProjectionStore(g.db)}
+    // The capability's own per-argument route decision, as policy and execution use it.
+    val stepRoute=remember(g) {{id:String,args:kotlinx.serialization.json.JsonObject->runCatching {g.registry.get(id)?.assess(args)}.getOrNull()}}
     var automations by remember {mutableStateOf(emptyList<AutomationSummary>())}
     var automationFilter by rememberSaveable {mutableStateOf(AutomationFilter.ALL)}
     var search by rememberSaveable {mutableStateOf("")}
@@ -224,7 +226,7 @@ fun AutomationsScreen(g:RuntimeGraph,authenticate:(String,()->Unit,(String)->Uni
                 },skills.associate {it.id to AutomationTemplates.title(it)})
                 OutlinedTextField(draft.label,{edit(draft.copy(label=it.take(120)))},label={Text(if(definition.id==AutomationTemplates.NOTICE_SKILL) "Reminder title" else "Name")},modifier=Modifier.fillMaxWidth(),singleLine=true)
                 Text(definition.description,style=MaterialTheme.typography.bodyMedium)
-                Text(BackgroundExecution.description(definition,capabilities),style=MaterialTheme.typography.titleSmall)
+                Text(BackgroundExecution.description(definition,capabilities,stepRoute),style=MaterialTheme.typography.titleSmall)
                 val mainWeather=setOf("wakeTime","departureTime","latitude","longitude")
                 if(definition.id=="weather.commute_check") {
                     Text("Choose a wake-time fallback and departure time. Your visible next alarm is used when suitable; your Clock alarms are never changed.")
@@ -333,7 +335,7 @@ fun AutomationsScreen(g:RuntimeGraph,authenticate:(String,()->Unit,(String)->Uni
             LazyColumn(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(12.dp)) {
                 item {
                     Text("${skills.firstOrNull {it.id==selected.skillId}?.let(AutomationTemplates::title) ?: selected.skillId}\n${selected.scheduleState.lowercase().replace('_',' ')}")
-                    skills.firstOrNull {it.id==selected.skillId}?.let {Text(BackgroundExecution.description(it,capabilities),style=MaterialTheme.typography.bodySmall)}
+                    skills.firstOrNull {it.id==selected.skillId}?.let {Text(BackgroundExecution.description(it,capabilities,stepRoute),style=MaterialTheme.typography.bodySmall)}
                     if(selected.enabled) Text("Next: ${formatTime(selected.nextAtMs,selected.zoneId,locale,clock24)}")
                     else Text("Future runs are disabled. Existing active runs remain separate.")
                     selected.error?.let {Text(it,color=MaterialTheme.colorScheme.error)}
@@ -465,7 +467,7 @@ fun AutomationsScreen(g:RuntimeGraph,authenticate:(String,()->Unit,(String)->Uni
                 items(automations,key={it.id}) {a->
                     OutlinedCard(onClick={selectedId=a.id;inspectedRunId=null;runCursors=listOf(null);runFilter=AutomationRunFilter.ALL},modifier=Modifier.fillMaxWidth()) {Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
                         Text(a.label.ifBlank {a.id},style=MaterialTheme.typography.titleMedium)
-                        skills.firstOrNull {it.id==a.skillId}?.let {Text(BackgroundExecution.description(it,capabilities),style=MaterialTheme.typography.bodySmall)}
+                        skills.firstOrNull {it.id==a.skillId}?.let {Text(BackgroundExecution.description(it,capabilities,stepRoute),style=MaterialTheme.typography.bodySmall)}
                         StatusPill(if(a.enabled) a.scheduleState.lowercase().replace('_',' ') else "Paused",if(a.enabled) StatusTone.GOOD else StatusTone.NEUTRAL)
                         if(a.enabled) Text(a.nextAtMs?.let {"Next: ${formatTime(it,a.zoneId,locale,clock24)}"} ?: "Next run time unavailable",style=MaterialTheme.typography.bodyMedium)
                         a.lastState?.let {Text("Last run: ${it.lowercase().replace('_',' ')}",style=MaterialTheme.typography.bodySmall)}
