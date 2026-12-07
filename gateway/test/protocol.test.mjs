@@ -14,7 +14,7 @@ import { Client as LegacyClient } from '@modelcontextprotocol/sdk/client/index.j
 import { StreamableHTTPClientTransport as LegacyTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
 const secret=()=>randomBytes(32).toString('base64url');
-const replayAgent=secret(), capacityAgent=secret();
+const replayAgent=secret(), capacityAgent=secret(), loadAgentA=secret(), loadAgentB=secret(), idleAgent=secret();
 const agent=secret(), otherAgent=secret(), revokedAgent=secret(), device=secret(), enrollment=secret();
 const hash=x=>createHash('sha256').update(x).digest('hex');
 const base='http://127.0.0.1:8788';
@@ -30,8 +30,10 @@ let progressAcknowledged=false;
 const capabilities=()=>[
   {descriptor:{id:'test.echo',version:1,title:'Fixture echo',description:'Test-only protocol peer',risk:'READ_ONLY',inputSchema:{type:'object',properties:{value:{type:'string'}},required:['value'],additionalProperties:false}},availability:'IMPLEMENTED'},
   {descriptor:{id:'test.write',version:1,title:'Fixture write',description:'Test-only disposable memory record',risk:'LOW_IMPACT',inputSchema:{type:'object',properties:{value:{type:'string'}},required:['value'],additionalProperties:false}},availability:'IMPLEMENTED'},
-  {descriptor:{id:'requests.get',version:1,title:'Fixture stored request',description:'Test-only result reconciliation',risk:'READ_ONLY',inputSchema:{type:'object',properties:{requestId:{type:'string'}},required:['requestId'],additionalProperties:false}},availability:'IMPLEMENTED'}
+  {descriptor:{id:'requests.get',version:1,title:'Fixture stored request',description:'Test-only result reconciliation',risk:'READ_ONLY',inputSchema:{type:'object',properties:{requestId:{type:'string'},view:{type:'string',enum:['FULL','STATE']}},required:['requestId'],additionalProperties:false}},availability:'IMPLEMENTED'}
 ];
+// The requests.get of phones built before the STATE view.
+const legacyCapabilities=()=>capabilities().map(c=>c.descriptor.id!=='requests.get'?c:{...c,descriptor:{...c.descriptor,inputSchema:{type:'object',properties:{requestId:{type:'string'}},required:['requestId'],additionalProperties:false}}});
 function respond(peer) {
   peer.on('message',raw=>{
     const m=JSON.parse(raw);
@@ -44,9 +46,13 @@ function respond(peer) {
       else peer.send(JSON.stringify({type:'result',id:m.id,record:storedResults.get(m.id)}));
       return;
     }
+    // A lookup the phone has not answered yet, to occupy the observation lane.
+    if(m.request.capabilityId==='requests.get' && m.request.arguments.requestId==='hold-lookup') return;
     executions++;
     if(m.request.capabilityId==='test.write') writes++;
-    const output=m.request.capabilityId==='requests.get'?storedResults.get(m.request.arguments.requestId):{value:m.request.arguments.value};
+    const target=m.request.arguments.requestId, stored=storedResults.get(target);
+    const output=m.request.capabilityId!=='requests.get'?{value:m.request.arguments.value}
+      :m.request.arguments.view==='STATE'?(stored?{view:'STATE',requestId:target,state:stored.state,terminal:true}:undefined):stored;
     const record={requestId:m.id,state:'SUCCEEDED',result:{output,backend:'TEST_ONLY'}};
     if(m.request.capabilityId==='test.write' || m.request.idempotencyKey) {storedResults.set(m.id,record);storedOperations.set(m.id,operation)}
     if(m.request.arguments.value==='lose-after-commit') {peer.close();return;}
@@ -71,7 +77,7 @@ before(async()=>{
   const config={name:'siconnect-protocol-test',main:resolve('src/index.ts'),compatibility_date:'2026-10-20',compatibility_flags:['nodejs_compat','global_fetch_strictly_public','enable_request_signal'],
     kv_namespaces:[{binding:'OAUTH_KV',id:'00000000000000000000000000000000'}],
     durable_objects:{bindings:[{name:'DEVICES',class_name:'DeviceBridge'}]},migrations:[{tag:'v1',new_sqlite_classes:['DeviceBridge']}],
-    vars:{PUBLIC_ORIGIN:base,DEVICE_ENROLL_TOKEN:enrollment,RECEIPT_AFTER_MS:'1500',AGENTS_JSON:JSON.stringify([{id:'test-agent',deviceId:'test-device',tokenSha256:hash(agent),expiresAt:Date.now()+3600000},{id:'revoked-agent',deviceId:'test-device',tokenSha256:hash(revokedAgent),expiresAt:Date.now()+3600000},{id:'replay-agent',deviceId:'test-device',tokenSha256:hash(replayAgent),expiresAt:Date.now()+3600000},{id:'second-agent',deviceId:'test-device',tokenSha256:hash(otherAgent),expiresAt:Date.now()+3600000},{id:'capacity-agent',deviceId:'test-device',tokenSha256:hash(capacityAgent),expiresAt:Date.now()+3600000}])}};
+    vars:{PUBLIC_ORIGIN:base,DEVICE_ENROLL_TOKEN:enrollment,RECEIPT_AFTER_MS:'1500',AGENTS_JSON:JSON.stringify([{id:'test-agent',deviceId:'test-device',tokenSha256:hash(agent),expiresAt:Date.now()+3600000},{id:'revoked-agent',deviceId:'test-device',tokenSha256:hash(revokedAgent),expiresAt:Date.now()+3600000},{id:'replay-agent',deviceId:'test-device',tokenSha256:hash(replayAgent),expiresAt:Date.now()+3600000},{id:'second-agent',deviceId:'test-device',tokenSha256:hash(otherAgent),expiresAt:Date.now()+3600000},{id:'capacity-agent',deviceId:'test-device',tokenSha256:hash(capacityAgent),expiresAt:Date.now()+3600000},{id:'load-a',deviceId:'test-device',tokenSha256:hash(loadAgentA),expiresAt:Date.now()+3600000},{id:'load-b',deviceId:'test-device',tokenSha256:hash(loadAgentB),expiresAt:Date.now()+3600000},{id:'idle-agent',deviceId:'test-device',tokenSha256:hash(idleAgent),expiresAt:Date.now()+3600000}])}};
   await writeFile(join(dir,'wrangler.json'),JSON.stringify(config),{mode:0o600});
   worker=spawn(resolve('node_modules/.bin/wrangler'),['dev','--config',join(dir,'wrangler.json'),'--port','8788','--ip','127.0.0.1','--local'],{env:{...process.env,WRANGLER_SEND_METRICS:'false'},stdio:['ignore','pipe','pipe']});
   worker.stdout.on('data',b=>{output+=b}); worker.stderr.on('data',b=>{output+=b});
@@ -671,7 +677,15 @@ test('a keyed retry reaching a still-running original is a receipt with the orig
     assert.equal(r.structuredContent.continuation.tool,'requests_get');
     assert.equal(r.structuredContent.continuation.arguments.requestId,r.structuredContent.requestId);
     assert.equal(r.structuredContent.continuation.doNotResubmitMutation,true);
-  } finally {peer.removeAllListeners('message');respond(peer);await c.close()}
+    assert.equal(r.structuredContent.continuation.arguments.view,'STATE','a phone offering the compact view is polled with it');
+    // An older phone's requests.get would reject the unknown argument, so its continuation omits it.
+    await rehello({capabilities:legacyCapabilities()});
+    const legacy=await client();
+    try {
+      const old=await legacy.callTool({name:'test_write',arguments:{value:'long',_siconnectOperationKey:'still-running-legacy'}});
+      assert.deepEqual(old.structuredContent.continuation.arguments,{requestId:old.structuredContent.requestId});
+    } finally {await legacy.close()}
+  } finally {peer.removeAllListeners('message');respond(peer);await c.close();await rehello()}
 });
 async function timed(c,args){const started=Date.now();const r=await c.callTool({name:'test_write',arguments:args});return {r,elapsed:Date.now()-started}}
 const lookup={tool:'requests_get',doNotResubmitMutation:true};
@@ -689,7 +703,7 @@ test('a reply withheld after the phone completed is reported as forwarded, never
     assert.equal(receipt.state,undefined,'the gateway never invents a phone execution state');
     assert.equal(receipt.phoneState,undefined);assert.equal(receipt.phoneProgressSupported,false);
     assert.match(receipt.detail,/may already have finished/);assert.doesNotMatch(receipt.detail,/still working|accepted/i);
-    assert.deepEqual(receipt.continuation,{...lookup,arguments:{requestId:receipt.requestId}});
+    assert.deepEqual(receipt.continuation,{...lookup,arguments:{requestId:receipt.requestId,view:'STATE'}});
     assert.equal(writes,before+1,'the fixture phone already completed the action');
     // The documented continuation reads the completed original while its reply is still withheld.
     const read=await c.callTool({name:'requests_get',arguments:{requestId:receipt.requestId}});
@@ -774,4 +788,42 @@ test('one agent with abandoned in-flight calls cannot lock other agents out of t
     const result=await other.callTool({name:'test_echo',arguments:{value:'other agent'}});
     assert.equal(result.structuredContent.result.output.value,'other agent');
   } finally {await c.close();await other.close()}
+});
+test('the documented lookup works while held calls fill the agent and device caps, and never runs the original',{timeout:30000},async()=>{
+  await reconnectPeer();
+  const clients=[];const held=[];
+  const hold=async(token,label)=>{const c=await client(false,token);clients.push(c);
+    for(let i=0;i<8;i++) held.push(c.callTool({name:'test_write',arguments:{value:'hold-after-commit',_siconnectOperationKey:`${label}-${i}`}}));
+    return c};
+  try {
+    const before=writes;
+    const owner=await hold(capacityAgent,'cap-owner');
+    await hold(loadAgentA,'cap-a');await hold(loadAgentB,'cap-b');await hold(agent,'cap-c');
+    const receipts=(await Promise.all(held)).map(r=>r.structuredContent);
+    assert.equal(receipts.filter(r=>r.observation==='FORWARDED_AWAITING_PHONE_RESULT').length,32,'32 forwarded calls are held at the device cap');
+    assert.equal(writes,before+32);
+    // Ordinary work is refused at both caps and nothing is forwarded.
+    assert.equal((await owner.callTool({name:'test_echo',arguments:{value:'ninth'}})).structuredContent.error,'AGENT_BUSY');
+    const idle=await client(false,idleAgent);clients.push(idle);
+    const refused=(await idle.callTool({name:'test_echo',arguments:{value:'idle'}})).structuredContent;
+    assert.equal(refused.error,'DEVICE_BUSY');assert.equal(refused.executionDispatched,false);assert.match(refused.detail,/own small allowance/);
+    // The held agent follows its receipt's continuation exactly as given.
+    const {tool,arguments:args}=receipts[0].continuation;
+    assert.deepEqual(args,{requestId:receipts[0].requestId,view:'STATE'});
+    const state=await owner.callTool({name:tool,arguments:args});
+    assert.equal(state.isError,false);
+    assert.equal(state.structuredContent.result.output.state,'SUCCEEDED');
+    assert.equal(state.structuredContent.result.output.requestId,receipts[0].requestId,'the output names the inspected original');
+    assert.notEqual(state.structuredContent.requestId,receipts[0].requestId,'the lookup has its own identity');
+    // An unrelated idle agent's own lookup also proceeds; the phone, not the gateway, decides ownership.
+    const idleLookup=(await idle.callTool({name:'requests_get',arguments:{requestId:'unknown-to-idle',view:'STATE'}})).structuredContent;
+    assert.equal(idleLookup.error,undefined,'forwarded to the phone despite the full device cap');assert.equal(idleLookup.state,'SUCCEEDED');
+    // The lane is bounded: two unanswered lookups fill this agent's share, a third is refused unforwarded.
+    const pendingLookups=[0,1].map(()=>owner.callTool({name:'requests_get',arguments:{requestId:'hold-lookup',view:'STATE'}}));
+    await new Promise(r=>setTimeout(r,300));
+    const third=(await owner.callTool({name:'requests_get',arguments:{requestId:receipts[1].requestId,view:'STATE'}})).structuredContent;
+    assert.equal(third.error,'AGENT_BUSY');assert.equal(third.observationLane,true);assert.equal(third.executionDispatched,false);
+    assert.equal(writes,before+32,'no lookup resent, adopted or executed a held action');
+    await Promise.all(pendingLookups);
+  } finally {await reconnectPeer();await Promise.all(clients.map(c=>c.close()))}
 });

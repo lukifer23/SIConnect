@@ -12,11 +12,15 @@ import {DiscoveryReads, type DiscoveryScope} from './discovery.js';
 
 type SocketState = { epoch: string; ready: boolean; connectionProbe?: boolean; scopedDiscovery?: boolean; revocationReplay?: boolean; progressFrames?: boolean };
 /** phone: the latest state the phone itself reported for this request (progress frames), never inferred. */
-type Pending = { epoch: string; agentId: string; resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: ReturnType<typeof setTimeout>; phone?: { state: string; observedAtMs: number } };
+type Pending = { epoch: string; agentId: string; observation: boolean; resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: ReturnType<typeof setTimeout>; phone?: { state: string; observedAtMs: number } };
 const encoder = new TextEncoder();
 /** Phone request states that are neither finished nor failed. */
 const PENDING_STATES = new Set(['RECEIVED', 'VALIDATED', 'AWAITING_APPROVAL', 'APPROVED', 'EXECUTING', 'VERIFYING']);
 /** States a progress frame may report: durably recorded and not yet finished. */
+// Lookups of an agent's own stored requests. They never run or adopt the inspected request.
+const OBSERVATION_CAPABILITIES = new Set(['requests.get', 'requests.recent', 'requests.output']);
+const OBSERVATION_PER_AGENT = 2;
+const OBSERVATION_PER_DEVICE = 4;
 const PHONE_PROGRESS_STATES = new Set(['RECEIVED', 'VALIDATED', 'APPROVED', 'EXECUTING', 'VERIFYING']);
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
 
@@ -136,11 +140,22 @@ export class DeviceBridge extends DurableObject<Env> {
       // An identical keyed retry of a call still in flight learns that before any capacity limit.
       if (this.pending.has(id)) return json({ error: 'REQUEST_IN_FLIGHT', requestId: id, executionDispatched: true,
         recovery: { tool: 'requests_get', arguments: { requestId: id }, doNotResubmitMutation: true } }, 409);
-      // Per-agent cap first: one client's abandoned or slow calls must not starve every other agent.
-      let ownPending = 0;
-      for (const p of this.pending.values()) if (p.agentId === body.agentId) ownPending++;
-      if (ownPending >= 8) return notSent('AGENT_BUSY', 429, { detail: 'This agent already has 8 calls in flight on the phone. Wait for them or read their request IDs with requests_recent.' });
-      if (this.pending.size >= 32) return notSent('DEVICE_BUSY', 429, { detail: 'The phone has 32 calls in flight. This attempt was not forwarded.' });
+      // Reading one's own request records is the documented way to follow held work, so those reads
+      // have a small lane of their own instead of competing with the work they observe. The phone still
+      // authenticates each read, checks ownership and never executes the inspected request.
+      const observation = OBSERVATION_CAPABILITIES.has(String(body.request.capabilityId));
+      let ownPending = 0, devicePending = 0;
+      for (const p of this.pending.values()) if (p.observation === observation) { devicePending++; if (p.agentId === body.agentId) ownPending++; }
+      if (observation) {
+        if (ownPending >= OBSERVATION_PER_AGENT) return notSent('AGENT_BUSY', 429, { observationLane: true,
+          detail: `This agent already has ${OBSERVATION_PER_AGENT} request lookups in flight. Wait for one to answer before looking again.` });
+        if (devicePending >= OBSERVATION_PER_DEVICE) return notSent('DEVICE_BUSY', 429, { observationLane: true,
+          detail: `The phone is answering ${OBSERVATION_PER_DEVICE} request lookups. This lookup was not forwarded; try again shortly.` });
+      } else {
+        // Per-agent cap first: one client's abandoned or slow calls must not starve every other agent.
+        if (ownPending >= 8) return notSent('AGENT_BUSY', 429, { detail: 'This agent already has 8 calls in flight on the phone. Nothing was forwarded. Its earlier calls can still be followed: requests_get with view STATE on an original request ID, or requests_recent to list them.' });
+        if (devicePending >= 32) return notSent('DEVICE_BUSY', 429, { detail: 'The phone has 32 calls in flight. This attempt was not forwarded. Request lookups (requests_get, requests_recent, requests_output) still have their own small allowance.' });
+      }
       // Only attempts that would reach the phone count toward its rate limit.
       const now = Date.now();
       const slot = Math.floor(now / 60_000);
@@ -173,7 +188,7 @@ export class DeviceBridge extends DurableObject<Env> {
       let entry: Pending | undefined;
       const settled = new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('GATEWAY_TIMEOUT_UNKNOWN_OUTCOME')), Math.min(expiry - Date.now(), 130_000));
-        entry = { epoch, agentId: body.agentId, resolve, reject, timer };
+        entry = { epoch, agentId: body.agentId, observation, resolve, reject, timer };
         this.pending.set(id, entry);
         request.signal.addEventListener('abort', aborted, { once: true });
         if (request.signal.aborted) { aborted(); return; }
@@ -474,6 +489,15 @@ export async function serveMcp(request: Request, env: Env, authorization: PhoneA
         }
       }
       const tools = compiled.tools;
+      // Phones whose requests.get offers the compact STATE view get continuations that poll with it.
+      // Older phones would reject the unknown argument, so they keep the full-record lookup.
+      const stateView = tools.some(t => t.id === 'requests.get' &&
+        !!(t.listing.inputSchema as {properties?: Record<string, unknown>}).properties?.view);
+      const polling = (value: unknown) => {
+        const c = value as {tool?: unknown; arguments?: Record<string, unknown>} | undefined;
+        if (stateView && c?.tool === 'requests_get' && c.arguments && typeof c.arguments === 'object' && !('view' in c.arguments))
+          c.arguments.view = 'STATE';
+      };
       const handler = createMcpHandler(() => {
         const server = new McpServer({ name: 'SIConnect', version: '0.2.0' }, { jsonSchemaValidator: new CfWorkerJsonSchemaValidator() });
         for (const {id, listing, inputSchema} of tools) {
@@ -495,6 +519,7 @@ export async function serveMcp(request: Request, env: Env, authorization: PhoneA
               // the client still gets the identity needed to reconcile instead of a bare text error.
               const unknown = { error: 'GATEWAY_INTERNAL_UNKNOWN_OUTCOME', requestId, executionDispatched: 'UNKNOWN', outcome: 'UNKNOWN',
                 recovery: { tool: 'requests_get', arguments: { requestId }, doNotResubmitMutation: true } };
+              polling(unknown.recovery);
               return { content: [{ type: 'text', text: JSON.stringify(unknown) }], structuredContent: unknown, isError: true };
             }
             // A pending phone record (awaiting approval, or a keyed retry reaching a still-running original)
@@ -511,6 +536,7 @@ export async function serveMcp(request: Request, env: Env, authorization: PhoneA
             const _meta = { 'siconnect/timing': { ...(gatewayTiming && typeof gatewayTiming === 'object' ? gatewayTiming : {}), toolCallMs: Date.now() - startedAt } };
             if (pending && !receipt) record.continuation = { tool: 'requests_get', arguments: { requestId: record.requestId }, doNotResubmitMutation: true,
               ...(record.state === 'AWAITING_APPROVAL' ? { approvalExpiresAtMs: record.approvalExpiresAtMs } : {}) };
+            polling(record.continuation); polling(record.recovery);
             return { content: [{ type: 'text', text: JSON.stringify(record) }], structuredContent: record, _meta,
               isError: !response.ok || (record.state !== 'SUCCEEDED' && !pending) };
           });

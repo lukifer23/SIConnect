@@ -43,6 +43,7 @@ fun registerCapabilities(g: RuntimeGraph) {
     registerNotificationActionCapabilities(g)
     registerUiCapabilities(g.registry,g.ui)
     g.registry.register(RequestOutputCapability(g))
+    g.registry.register(RequestLookupCapability(g.requests))
     g.registry.register(PackageInspectionCapability(g.context))
     val c = g.context
     fun op(id: String, title: String, schema: JsonObject = objectSchema(), risk: RiskClass = RiskClass.READ_ONLY,
@@ -51,11 +52,6 @@ fun registerCapabilities(g: RuntimeGraph) {
         g.registry.register(Operation(CapabilityDescriptor(id, title = title, description = title + if(id=="apps.launch") ". Opens the target app on the shared device screen." else ". Runs without opening an Activity or navigating the shared screen.", inputSchema = schema,
             interaction=if(id=="apps.launch") InteractionMode.SCREEN else InteractionMode.BACKGROUND,backend = BackendKind.NATIVE, risk = risk, sideEffects = if (risk > RiskClass.READ_ONLY) listOf(title) else emptyList()), available, detail,
             body = { a, ctx -> native(body(a, ctx)) }))
-    }
-    op("requests.get", "Inspect your own request", objectSchema { string("requestId", "Request ID", true, maxLength=200) }) { a, ctx ->
-        val record=g.requests.get(a.str("requestId")) ?: throw CapabilityException("NOT_FOUND", "Unknown request")
-        if(record.agentId!=ctx.agentId) throw CapabilityException("POLICY_DENIED", "Request belongs to another agent")
-        AppJson.encodeToJsonElement(RequestRecord.serializer(),record)
     }
     op("requests.recent", "Find your recent original request IDs after a lost response", objectSchema {
         integer("limit","Maximum recent metadata rows",min=1,max=50)
@@ -241,3 +237,4 @@ internal fun backendDescriptor(backend:()->BackendKind,build:(BackendKind)->Capa
         cache.get()?.takeIf {it.first==kind}?.second ?: build(kind).also {cache.set(kind to it)}
     }
 }
+

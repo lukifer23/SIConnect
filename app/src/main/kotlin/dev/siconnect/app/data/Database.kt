@@ -445,6 +445,21 @@ class SqlRequestStore(private val db: SIConnectDb) : RequestStore {
         changed
     }
 
+    /**
+     * Polling projection of one live record: indexed columns plus a few small fields that SQLite
+     * extracts from the stored JSON, so neither the result payload nor the JSON text crosses into the
+     * app. Compacted identities (tombstones) are already small and decode normally. Null when unknown.
+     */
+    fun stateView(requestId: String): RequestStateView? =
+        db.readableDatabase.rawQuery("""SELECT request_id,agent_id,capability_id,state,created_at,updated_at,parent_request_id,outcome,
+            json_extract(json,'$.approvalExpiresAtMs'),json_extract(json,'$.errorCode'),substr(json_extract(json,'$.errorMessage'),1,300),
+            json_extract(json,'$.result.verification'),json_extract(json,'$.payloadExpired'),length(CAST(json AS BLOB))
+            FROM requests WHERE request_id=?""", arrayOf(requestId)).use { c ->
+            if (!c.moveToFirst()) null else RequestStateView(c.getString(0), c.getString(1), c.getString(2), RequestState.valueOf(c.getString(3)),
+                c.getLong(4), c.getLong(5), c.getString(6), c.getString(7), if (c.isNull(8)) null else c.getLong(8), c.getString(9),
+                c.getString(10), c.getString(11), !c.isNull(12) && c.getInt(12) == 1, c.getLong(13))
+        } ?: tombstone("request_id=?", arrayOf(requestId))?.let { RequestStateView.of(it) }
+
     private fun tombstone(where:String,args:Array<String>):RequestRecord? =
         db.readableDatabase.query("request_tombstones",arrayOf("request_id"),where,args,null,null,null,"1")
             .mapAll {it.getString(0)}.firstOrNull()?.let {db.readableDatabase.storedJson("request_tombstones","request_id",it)?.let(::decode)}
@@ -460,6 +475,17 @@ class SqlRequestStore(private val db: SIConnectDb) : RequestStore {
         put("capability_id", r.capabilityId); put("state", r.state.name); put("created_at", r.createdAtMs)
         put("updated_at", r.updatedAtMs); put("parent_request_id", r.parentRequestId); put("outcome", outcomeProjection(r))
         put("json", AppJson.encodeToString(RequestRecord.serializer(), r))
+    }
+}
+
+/** What a status poll needs, without the stored result. [recordBytes] is the full record's UTF-8 size. */
+data class RequestStateView(val requestId: String, val agentId: String, val capabilityId: String, val state: RequestState,
+    val createdAtMs: Long, val updatedAtMs: Long, val parentRequestId: String?, val outcome: String?, val approvalExpiresAtMs: Long?,
+    val errorCode: String?, val errorMessage: String?, val verification: String?, val payloadExpired: Boolean, val recordBytes: Long) {
+    companion object {
+        fun of(r: RequestRecord) = RequestStateView(r.requestId, r.agentId, r.capabilityId, r.state, r.createdAtMs, r.updatedAtMs,
+            r.parentRequestId, outcomeProjection(r), r.approvalExpiresAtMs, r.errorCode, r.errorMessage?.take(300), r.result?.verification?.name,
+            r.payloadExpired, AppJson.encodeToString(RequestRecord.serializer(), r).toByteArray(Charsets.UTF_8).size.toLong())
     }
 }
 

@@ -30,6 +30,7 @@ class GatewayHelloTest {
             put("connectionProbe", true)
             put("scopedDiscovery", true)
             put("revocationReplay", true)
+            put("progressFrames", true)
             put("capabilities", JsonArray(listOf(AppJson.encodeToJsonElement(CapabilityStatus.serializer(), status))))
             put("revokedAgents", JsonArray(emptyList()))
         }
