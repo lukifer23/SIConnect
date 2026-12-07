@@ -20,6 +20,8 @@ import java.util.UUID
 class CodexLaunchDeviceTest {
     private val bin = "/data/data/com.termux/files/usr/bin/"
     private val entry = "/data/data/com.termux/files/usr/lib/node_modules/@openai/codex/bin/codex.js"
+    /** The owner-installed compatibility launcher (docs/termux-integration.md); it supplies DNS and CA setup the plain Node route lacks here. */
+    private val compatibility = "/data/data/com.termux/files/home/.siconnect/bin/codex-android"
 
     @Test fun aHarmlessCodexRunReportsOnlyObservedLaunchPhasesAndItsLateResult() = runBlocking {
         val g = InstrumentationRegistry.getInstrumentation().targetContext.graph; g.ready.await()
@@ -37,15 +39,19 @@ class CodexLaunchDeviceTest {
         }), Origin.REMOTE)
         var settled = false
         try {
-            val probe = shell("mkdir -p '$workspace' && if [ -f '$entry' ] && [ -x '${bin}node' ]; then echo CODEX_PRESENT; else echo CODEX_MISSING; fi")
+            val probe = shell("mkdir -p '$workspace' && if [ -f '$entry' ] && [ -x '${bin}node' ]; then echo CODEX_PRESENT; else echo CODEX_MISSING; fi; " +
+                "if [ -f '$compatibility' ]; then echo LAUNCHER_PRESENT; fi")
             assertEquals(probe.errorMessage, RequestState.SUCCEEDED, probe.state)
-            val present = probe.result!!.output.jsonObject["stdout"]!!.jsonPrimitive.content.contains("CODEX_PRESENT")
+            val probed = probe.result!!.output.jsonObject["stdout"]!!.jsonPrimitive.content
+            val present = probed.contains("CODEX_PRESENT")
+            val useCompatibility = probed.contains("LAUNCHER_PRESENT")
             if (!present) Log.i("CodexAcceptance", "prerequisite missing: Codex npm entrypoint or Termux node not installed")
             assumeTrue("Prerequisite: Codex installed in Termux at $entry with Termux node", present)
 
             val started = System.currentTimeMillis()
             val parent = g.engine.submit(InvocationRequest(agentId = id, capabilityId = "codex.execute", arguments = buildJsonObject {
-                put("nodeEntrypoint", entry); put("cwd", workspace); put("allowOutsideGitRepository", true); put("timeoutMs", 90_000)
+                if (useCompatibility) put("androidCompatibilityLauncher", compatibility) else put("nodeEntrypoint", entry)
+                put("cwd", workspace); put("allowOutsideGitRepository", true); put("timeoutMs", 90_000)
                 put("prompt", "Reply with the single word ok. Do not run any commands and do not create, change or delete any files.")
             }, expiresAtMs = System.currentTimeMillis() + 120_000), Origin.REMOTE)
             val out = parent.result!!.output.jsonObject
@@ -68,7 +74,7 @@ class CodexLaunchDeviceTest {
             val callback = journal["callbackReceived"]?.jsonPrimitive?.booleanOrNull == true
             settled = callback
             val late = dev.siconnect.app.termux.CodexOutcome.classify(g.requests.get(childId)!!, journal)
-            Log.i("CodexAcceptance", "parentPhase=$phase parentMs=${parent.updatedAtMs - started} callback=$callback latePhase=${late.phase} " +
+            Log.i("CodexAcceptance", "launcher=${if (useCompatibility) "compatibility" else "node"} parentPhase=$phase parentMs=${parent.updatedAtMs - started} callback=$callback latePhase=${late.phase} " +
                 "report=${late.report} exit=${journal["exitCode"]} truncated=${journal["stdoutTruncated"]} childState=${g.requests.get(childId)!!.state}")
             assertTrue("Termux reported a result within three minutes", callback)
             assertTrue(late.phase.name, late.phase.name in setOf("PROCESS_EXITED", "PROCESS_FAILED"))
