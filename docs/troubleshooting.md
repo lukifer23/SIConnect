@@ -37,6 +37,8 @@ A pairing invitation and the browser's consent session each expire. Restart cons
 
 ## Device control unavailable after reboot or update
 
+Android turns Wireless debugging off across reboots, and SIConnect never turns it back on itself. With saved recovery enabled, build 38 posts one quiet **Advanced device control is paused** notification per boot. Tap it to open Developer options, then turn on **Wireless debugging** on your trusted Wi-Fi network. SIConnect sees the change and reconnects with its saved pairing; no new pairing code is needed. Agents see `WIRELESS_DEBUGGING_OFF` in `system_recovery_status` until then. Native background tools keep working throughout.
+
 Native tools can still work. After an authorized ADB connection, run `python3 tools/start_builtin.py --serial <serial>`; add `--restart` after an APK update. This starts the bundled privileged authority; it is not a Mac-side runtime server. Phone-local pairing, raw-v2 Binder bootstrap and the tested trusted-Wi-Fi reboot recovery have passed. See [phone setup and failure handling](phone-setup.md). Mac-assisted restoration is separate historical evidence; normal local recovery does not invoke the Mac script. Never claim an app-sandbox process is privileged shell.
 
 ## Remote bridge stopped notification

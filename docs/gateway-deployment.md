@@ -96,7 +96,7 @@ The guarantee depends on the phone retaining its request/idempotency identity; i
 
 ## Failure boundaries and live acceptance
 
-Every `/invoke` failure names the attempt’s `requestId` and whether it reached the phone. This applies to the Worker source from December 6; check that the deployed version includes it before relying on these fields.
+Every `/invoke` failure names the attempt’s `requestId` and whether it reached the phone. This applies from Worker version `7b8f5943-0adb-4451-9ac4-59e5740c9600`, deployed December 6.
 
 | Reply | Meaning |
 | --- | --- |
@@ -107,6 +107,8 @@ Every `/invoke` failure names the attempt’s `requestId` and whether it reached
 | Phone error with `phoneRecordStored: false` | The phone rejected the call before storing a record, so no recovery lookup is offered. |
 
 Only attempts that were actually forwarded count toward the per-agent rate limit.
+
+A call that is still running after `RECEIPT_AFTER_MS` (default 25,000 ms) returns HTTP 202 to the Worker. The agent gets a non-error result: `state: RUNNING`, `receipt: true`, `executionDispatched: true` and a `requests_get` continuation. The Durable Object keeps tracking the call until the phone replies or the 130-second hard deadline passes. The SDK client's default 60-second timeout therefore never runs out first. Each tool result's `_meta["siconnect/timing"]` reports `phoneRoundTripMs` (Durable Object send to reply) and `workerMs` (the whole tool call). Timing stays outside the stored record, so an identical retry still returns an identical record.
 
 `DEVICE_OFFLINE` also includes `failureLayer: TRANSPORT` and `backendAvailability: UNKNOWN`. It does not establish a stopped privileged daemon. Preserve prior operation identity and use the existing connection; do not re-pair agents or add a companion based on this error.
 

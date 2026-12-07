@@ -6,10 +6,18 @@ Updated December 6, 2026. This is the single current status page. Dated reports 
 
 | Item | Value |
 | --- | --- |
-| Android source build | **0.6.0-dev.29 / versionCode 37**, installed in place on the Fold on December 6 with the existing debug signer. |
+| Android source build | **0.6.0-dev.30 / versionCode 38**, installed in place on the Fold on December 6 with the existing debug signer. |
 | Main SQLite schema | **17** (adds a per-agent reminder history index and a request `outcome` projection); Termux journal **1**; Clock journal **1** |
 | Phone capabilities | **113** registered descriptors (host contract test and installed registry on build 37) |
-| Gateway | Last recorded deployment: Worker version `fe3d1b13-dc85-4df9-937f-76e7893e6ff4`, November 20 (US Central). The December 6 Worker source changes below are **not deployed**; deployment needs the owner’s direction. |
+| Gateway | Worker version `7b8f5943-0adb-4451-9ac4-59e5740c9600` deployed December 6 with the owner’s approval (`wrangler deploy --keep-vars`). Previous version `fe3d1b13-dc85-4df9-937f-76e7893e6ff4`. Health, OAuth discovery and the MCP 401 challenge were checked after deployment. |
+
+Build 38 and the deployed Worker add:
+
+- **Long work no longer looks like a failure.** The MCP SDK client gives up after 60 s by default, but the gateway used to wait up to 130 s. A tool call still running after 25 s now returns a non-error `RUNNING` receipt with the request ID and a `requests_get` continuation. The phone keeps working, and identical retries still see `REQUEST_IN_FLIGHT`.
+- **Timing per call.** Each tool result carries `_meta["siconnect/timing"]` with the gateway-to-phone round trip and total Worker time. The phone already logs its own dispatch, invocation and serialization times per request.
+- **A cap on waiting approvals.** One agent can hold at most 20 waiting approvals. Further requests needing approval are refused with `APPROVAL_QUEUE_FULL` before any prompt.
+- **Agent readiness.** `system_recovery_status` now also reports the calling agent's own grant, expiry, shared-screen permission, automatic level, waiting approvals and the phone lock state. It names `WIRELESS_DEBUGGING_OFF` when that is why the backend is down.
+- **Backend recovery after reboot.** A one-per-boot notice opens Developer options. SIConnect reconnects with the saved pairing as soon as Wireless debugging is back on. It still never changes secure settings itself.
 
 Build 37 is a daily-driver reliability pass:
 
@@ -29,7 +37,7 @@ Build 37 is a daily-driver reliability pass:
 - **Weather.** `latitude` and `longitude` must be supplied together. A lone coordinate is no longer mixed with half of the saved location.
 - **Background classification.** The Tool Catalog’s Background filter now includes tools that run natively in the background for some inputs, such as `clock.timer_start` with only a duration. Workflow previews ask each step’s capability for fixed inputs. Steps whose inputs are known only at run time show as conditional. Discovery, the catalog and previews share one rule.
 - **Owner review.** Home and Agents load each agent’s five oldest waiting approvals and exact counts. Before, they decoded every waiting approval on each refresh. The selected review still loads its full record.
-- **Gateway failure semantics (Worker source, not deployed).** Every `/invoke` failure carries the attempt’s `requestId`. Failures before forwarding report `executionDispatched: false` and `safeToRetry: true`. These are offline, busy, rate-limited, expired, oversized (`REQUEST_TOO_LARGE_NOT_DISPATCHED`, 413) and send failures. Failures after forwarding report `executionDispatched: true`, `outcome: UNKNOWN` and a `requests_get` recovery. A phone error that stored no record says `phoneRecordStored: false` and offers no recovery.
+- **Gateway failure semantics (deployed December 6).** Every `/invoke` failure carries the attempt’s `requestId`. Failures before forwarding report `executionDispatched: false` and `safeToRetry: true`. These are offline, busy, rate-limited, expired, oversized (`REQUEST_TOO_LARGE_NOT_DISPATCHED`, 413) and send failures. Failures after forwarding report `executionDispatched: true`, `outcome: UNKNOWN` and a `requests_get` recovery. A phone error that stored no record says `phoneRecordStored: false` and offers no recovery.
 
 Build 36 and the matching Worker source negotiate per-agent discovery and acknowledged revocation pages. The phone checks the requesting agent’s existing credential and current scope when the client lists tools. The Worker retains just the connection diagnostic if it cannot confirm scope. The phone independently checks each invocation. Pairing acknowledgements belong to the socket that published the invitation. The deployment ID above identifies the previous live Worker. Build 36 has host verification only.
 
@@ -57,12 +65,14 @@ The named Cloudflare Tunnel **SIConnect** showed **Healthy** with **No routes**.
 
 | Suite | Result |
 | --- | --- |
-| Core (JVM) | 95 pass |
+| Core (JVM) | 96 pass |
 | Android JVM unit | 164 pass |
 | Embedded ADB | 2 pass |
 | Python tools | 13 pass |
-| Gateway (local SDK v1/v2 protocol, test-only device peer) | 35 pass with the exported Android catalog |
+| Gateway (local SDK v1/v2 protocol, test-only device peer) | 36 pass with the exported Android catalog |
 | Lint | 0 errors, 97 warnings; release debug isolation passes |
+| Physical, code 38 | Installed in place (signer matched). The recovery notice was posted once with Wireless debugging off, and it stayed single across an instrumentation restart. `RecoveryCenterDeviceTest` (including the new agent-readiness case) and `CountdownDeviceTest` (now approving through the owner path): 7 pass. |
+| Gateway, December 6 | 36 local protocol tests pass, including a `RUNNING` receipt after the configured window, a retry seeing the call still in flight, the late phone reply releasing the slot, and timing kept out of the stored record. The shipped catalog of 113 descriptors is 201,590 bytes. |
 | Physical, code 37 | Installed in place on the Fold (signer SHA-256 matched before install; data preserved). Process start to gateway acknowledgement: 1036, 993 and 853 ms, against 2080, 1857 and 1567 ms for build 35 on the same boot. Startup admission was ready about 230 ms after process start. Instrumentation on disposable databases and disposable agents: reminder paging and query plans over 4,000 retained rows; the schema 16→17 upgrade; bounded waiting approvals; the Codex child-policy cases; legacy upgrades; proposals; retention; discovery; and per-input catalog classification. The Accessibility service stayed bound. |
 | Host, code 36 | The Worker accepted all 113 Android descriptors, accepted the 128-entry boundary and rejected 129. Two independent credentials received different tool lists and observed a changed grant. An unavailable scope retained the connection diagnostic. Closing one socket left the replacement pairing receipt intact. A host SQLite migration replayed 603 identities in ten pages after reopening the database. |
 | Physical, code 35 | The Fold acknowledged the existing Worker connection after the final in-place wireless install at 00:56:47 UTC on November 21. Both provider identities remained active and five remote identities remained revoked. Eleven device tests passed, covering revocations, credential preservation and legacy migrations. Build 35 provider-side calls are unverified. See the [matched restart measurements](performance.md). |
@@ -100,9 +110,9 @@ Run these on the physical phone with the existing signer. Do not reset data, bro
 - **Build 37 device tests that need owner setup:**
   - `RuntimeDeviceTest`’s three shell cases need the bundled backend authorized for this boot.
   - `ClockNativeDeviceTest` needs the owner’s coordination for a real Clock timer.
-  - `CountdownDeviceTest` submits as `local-owner` and expects no approval. The device owner’s automatic-approval level is LOW_IMPACT and `clock.timer_start` is MODERATE_IMPACT, so the test waits for approval. This test expectation predates build 37.
   - `HealthAlertDeviceTest`’s battery case needs the phone unplugged and at 98% or below; it was at 100% on USB.
-- **Gateway deployment.** Deploy the December 6 Worker failure semantics only with the owner’s direction. Then check `executionDispatched`/`safeToRetry` replies through a real client.
+- **Hosted checks of the December 6 Worker.** Call through Dot and Grok to confirm the phone answers on the new version. The phone logged no disconnect during the deploy. Check a `RUNNING` receipt with a real long call, and the `executionDispatched`/`safeToRetry` replies.
+- **Backend recovery after reboot.** Turn on Wireless debugging from the build 38 notice, then confirm the backend reconnects without pairing again.
 - **Build-27 items still pending:**
   - `messages.recent` limits and cleanup.
   - `codex.execute` with a real bounded request.
