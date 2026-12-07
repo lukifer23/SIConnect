@@ -256,16 +256,20 @@ class ExecutionEngine(
     }
 
     suspend fun cancel(requestId: String, by: String): RequestRecord? {
-        return synchronized(executionLock) {
+        var closedApproval: RequestRecord? = null
+        val result = synchronized(executionLock) {
         val record = store.get(requestId) ?: return@synchronized null
         when (record.state) {
             RequestState.RECEIVED, RequestState.VALIDATED, RequestState.AWAITING_APPROVAL, RequestState.APPROVED ->
                 transition(record, RequestState.CANCELLED, "request.cancelled", detail = "by $by") { it }
-                    .also(approvals::approvalClosed)
+                    .also { closedApproval = it }
             RequestState.EXECUTING -> { running[requestId]?.cancel(CancellationException("cancelled by $by")); store.get(requestId) }
             else -> record
         }
         }
+        // Removing the owner notification is Binder work; the durable CANCELLED state is already committed.
+        closedApproval?.let(approvals::approvalClosed)
+        return result
     }
 
     /** Waits up to [timeoutMs] for a terminal state or AWAITING_APPROVAL. */
@@ -339,11 +343,12 @@ class ExecutionEngine(
 
     private suspend fun execute(record: RequestRecord, capability: Capability, awaitCompletion: Boolean = true): RequestRecord {
         if (clock.nowMs() >= record.expiresAtMs) return transition(record, RequestState.EXPIRED, "request.expired") { it }
-        val job: Job
-        val executing: RequestRecord
-        synchronized(executionLock) {
         // Eligibility can change after initial evaluation/owner review but before dispatch.
         // This gate blocks queued work; it does not pretend to stop an already running action.
+        // Grant reads, provider/Binder availability probes and policy run before the global lock:
+        // a slow document provider must not stall other agents' reads or cancellations. Each
+        // rejection below is a CAS from the record's current state, and the coroutine rechecks a
+        // fresh grant, availability and policy immediately before backend dispatch.
         if(capability.descriptor.version!=record.capabilityVersion ||
             (record.selectedBackend!=null && record.selectedBackend!=capability.descriptor.backend))
             return fail(record,"CAPABILITY_CHANGED","Capability or selected backend changed before dispatch")
@@ -354,6 +359,11 @@ class ExecutionEngine(
             return fail(record,"POLICY_DENIED",current.reason)
         if(current.outcome==PolicyOutcome.REQUIRE_APPROVAL && record.state!=RequestState.APPROVED)
             return fail(record,"POLICY_CHANGED","Current policy now requires owner review; submit a new request")
+        val job: Job
+        val executing: RequestRecord
+        // The lock makes the EXECUTING compare-and-set and job registration one step relative to
+        // cancel() and the orphan sweep: cancel either wins the CAS or finds the registered job.
+        synchronized(executionLock) {
         if(clock.nowMs()>=record.expiresAtMs)
             return transition(record,RequestState.EXPIRED,"request.expired") {it}
         executing = transitionBlocking(record, RequestState.EXECUTING, "execution.started", backend = capability.descriptor.backend.name) { it }
