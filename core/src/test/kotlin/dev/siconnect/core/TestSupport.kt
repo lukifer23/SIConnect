@@ -12,6 +12,8 @@ import java.util.concurrent.atomic.AtomicInteger
 /** In-memory store with the same CAS + uniqueness semantics as the SQLite store on the device. */
 class MemoryStore : RequestStore {
     val records = ConcurrentHashMap<String, RequestRecord>()
+    /** Same monitor as insert/update, so a block sees and commits a consistent snapshot, like a SQLite write transaction. */
+    override fun <T> atomic(block: () -> T): T = synchronized(this) { block() }
     @Synchronized override fun insert(record: RequestRecord): Boolean {
         if (records.containsKey(record.requestId)) return false
         if (record.idempotencyKey != null && findByIdempotencyKey(record.agentId, record.idempotencyKey) != null) return false

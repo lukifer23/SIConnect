@@ -17,6 +17,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -218,21 +219,42 @@ class ExecutionEngine(
                 record, "UNAVAILABLE",
                 listOfNotNull(decision.reason, capability.availabilityDetail()).joinToString(": "),
             )
-            PolicyOutcome.REQUIRE_APPROVAL -> {
-                // One agent cannot bury the owner's review queue. Nothing runs; earlier approvals are untouched.
-                if (store.waitingApprovalCount(record.agentId) >= MAX_WAITING_APPROVALS_PER_AGENT)
-                    return transition(record, RequestState.DENIED, "request.denied") {
-                        it.copy(errorCode = "APPROVAL_QUEUE_FULL", errorMessage =
-                            "This agent already has $MAX_WAITING_APPROVALS_PER_AGENT actions waiting for owner approval. Nothing ran. Wait for the owner to review them, or cancel some with requests_cancel.")
-                    }
-                val approvalExpiry = minOf(record.expiresAtMs, now + approvalTtlMs)
-                val waiting = transition(record, RequestState.AWAITING_APPROVAL, "approval.requested") {
-                    it.copy(approvalExpiresAtMs = approvalExpiry)
-                }
-                if (waiting.state == RequestState.AWAITING_APPROVAL) approvals.approvalRequested(waiting)
-                waiting
-            }
+            PolicyOutcome.REQUIRE_APPROVAL -> admitForApproval(record, minOf(record.expiresAtMs, now + approvalTtlMs),
+                queueFullAdvice(grant, origin, now))
         }
+    }
+
+    /**
+     * One agent cannot bury the owner's review queue. The count and the winning transition commit
+     * together, so simultaneous requests can never take the queue past its limit. The owner is
+     * notified only for a committed waiting request, outside the transaction. Earlier approvals are untouched.
+     */
+    private fun admitForApproval(r: RequestRecord, approvalExpiry: Long, fullMessage: String): RequestRecord {
+        check(r.state == RequestState.VALIDATED) { "Approval admission from ${r.state} for ${r.requestId}" }
+        val at = clock.nowMs()
+        val waiting = r.copy(state = RequestState.AWAITING_APPROVAL, updatedAtMs = at, approvalExpiresAtMs = approvalExpiry)
+        val full = r.copy(state = RequestState.DENIED, updatedAtMs = at, errorCode = "APPROVAL_QUEUE_FULL", errorMessage = fullMessage)
+        val committed = store.atomic {
+            val next = if (store.waitingApprovalCount(r.agentId) >= MAX_WAITING_APPROVALS_PER_AGENT) full else waiting
+            if (!store.update(next, r.state)) null
+            else { log(next, if (next === waiting) "approval.requested" else "request.denied", error = next.errorCode); next }
+        } ?: return store.get(r.requestId) ?: r // cancellation won
+        updates.tryEmit(committed)
+        if (committed.state == RequestState.AWAITING_APPROVAL) approvals.approvalRequested(committed)
+        return committed
+    }
+
+    /** Only steps this identity or the owner can take. requests_cancel is offered only if this agent may run it unprompted. */
+    private fun queueFullAdvice(grant: AgentGrant?, origin: Origin, now: Long): String {
+        val cancel = registry.get("requests.cancel")
+        val probe = JsonObject(mapOf("requestId" to JsonPrimitive("waiting-request")))
+        val selfCancel = cancel != null && runCatching {
+            policy.evaluate(grant, cancel.descriptor, probe, cancel.assess(probe), cancel.availability(probe), controls(), origin, now).outcome == PolicyOutcome.ALLOW
+        }.getOrDefault(false)
+        return "This agent already has $MAX_WAITING_APPROVALS_PER_AGENT actions waiting for owner approval. Nothing ran and the owner was not notified. " +
+            "The owner can approve or deny them in SIConnect, and each one ends by itself at its approvalExpiresAtMs (requests_get with view STATE shows it). " +
+            if (selfCancel) "You can also withdraw ones you no longer need with requests_cancel." else
+                "Cancelling them yourself would need owner approval too, so wait for a review or an expiry before asking again."
     }
 
     /**
