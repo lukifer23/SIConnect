@@ -13,6 +13,8 @@ internal data class GatewayHello(
     val connectionProbe: Boolean = true,
     val scopedDiscovery: Boolean = true,
     val revocationReplay: Boolean = true,
+    /** Offer progress frames; they are sent only after hello_ack accepts them. */
+    val progressFrames: Boolean = true,
 )
 
 /** Each socket owns its own snapshot. Only a successful enqueue suppresses an identical update. */

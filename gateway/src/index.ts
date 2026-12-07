@@ -10,11 +10,14 @@ import { invocationEnvelope, invocationSchema } from './invocation.js';
 import {readCatalog, type Capability, type CatalogReply} from './catalog.js';
 import {DiscoveryReads, type DiscoveryScope} from './discovery.js';
 
-type SocketState = { epoch: string; ready: boolean; connectionProbe?: boolean; scopedDiscovery?: boolean; revocationReplay?: boolean };
-type Pending = { epoch: string; agentId: string; resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: ReturnType<typeof setTimeout> };
+type SocketState = { epoch: string; ready: boolean; connectionProbe?: boolean; scopedDiscovery?: boolean; revocationReplay?: boolean; progressFrames?: boolean };
+/** phone: the latest state the phone itself reported for this request (progress frames), never inferred. */
+type Pending = { epoch: string; agentId: string; resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: ReturnType<typeof setTimeout>; phone?: { state: string; observedAtMs: number } };
 const encoder = new TextEncoder();
 /** Phone request states that are neither finished nor failed. */
 const PENDING_STATES = new Set(['RECEIVED', 'VALIDATED', 'AWAITING_APPROVAL', 'APPROVED', 'EXECUTING', 'VERIFYING']);
+/** States a progress frame may report: durably recorded and not yet finished. */
+const PHONE_PROGRESS_STATES = new Set(['RECEIVED', 'VALIDATED', 'APPROVED', 'EXECUTING', 'VERIFYING']);
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
 
 export class DeviceBridge extends DurableObject<Env> {
@@ -117,6 +120,7 @@ export class DeviceBridge extends DurableObject<Env> {
       return json({protocol: 2, online: !!await this.activeSocket(), ...catalog, scopeStatus, capabilities});
     }
     if (path === '/invoke') {
+      const receivedAt = Date.now();
       const body = await request.json() as { agentId: string; agentToken: string; transportExpiresAtMs?: number; request: Record<string, unknown> };
       const id = String(body.request.requestId);
       // Every reply names the attempt's request ID. executionDispatched:false with safeToRetry means
@@ -159,14 +163,18 @@ export class DeviceBridge extends DurableObject<Env> {
         this.pending.get(id)?.reject(new Error(dispatched ? 'CLIENT_DISCONNECTED_UNKNOWN_OUTCOME' : 'CLIENT_DISCONNECTED_NOT_DISPATCHED'));
       };
       // The phone keeps executing past any HTTP client timeout (the MCP SDK defaults to 60 s). After
-      // receiptAfter the agent gets a RUNNING receipt naming the request to continue; the in-flight
-      // entry stays until the phone replies or the hard deadline passes, so identical retries still
-      // learn REQUEST_IN_FLIGHT and the per-agent cap still counts the work.
+      // receiptAfter the agent gets a receipt that reports only what was observed: forwarded, and (with
+      // progress frames) the state the phone itself recorded. The in-flight entry stays until the phone
+      // replies or the hard deadline passes, so identical retries still learn REQUEST_IN_FLIGHT and the
+      // per-agent cap still counts the work.
       const receiptAfter = Math.max(1_000, Number(this.env.RECEIPT_AFTER_MS ?? 25_000) || 25_000);
+      const progressFrames = (socket.deserializeAttachment() as SocketState).progressFrames === true;
       let sentAt = 0;
+      let entry: Pending | undefined;
       const settled = new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('GATEWAY_TIMEOUT_UNKNOWN_OUTCOME')), Math.min(expiry - Date.now(), 130_000));
-        this.pending.set(id, { epoch, agentId: body.agentId, resolve, reject, timer });
+        entry = { epoch, agentId: body.agentId, resolve, reject, timer };
+        this.pending.set(id, entry);
         request.signal.addEventListener('abort', aborted, { once: true });
         if (request.signal.aborted) { aborted(); return; }
         try { socket.send(envelope); } catch { reject(new Error('DEVICE_SEND_FAILED_NOT_DISPATCHED')); return; }
@@ -174,31 +182,42 @@ export class DeviceBridge extends DurableObject<Env> {
       });
       // Whoever finishes, the entry is released exactly once, when the phone's own outcome is known.
       const release = () => {
-        const entry = this.pending.get(id);
         if (entry) clearTimeout(entry.timer);
-        this.pending.delete(id);
+        // A keyed retry may have replaced nothing here: delete only this attempt's own entry.
+        if (this.pending.get(id) === entry) this.pending.delete(id);
       };
       settled.then(release, release);
+      // Durable Object view only: from this /invoke arriving to its reply. Never a client-observed latency.
+      const timing = (extra: Record<string, unknown> = {}) => ({ bridgeMs: Date.now() - receivedAt, ...extra });
       let receiptTimer: ReturnType<typeof setTimeout> | undefined;
       const receipt = new Promise<'RECEIPT'>(resolve => { receiptTimer = setTimeout(() => resolve('RECEIPT'), receiptAfter); });
       try {
         const result = await Promise.race([settled, receipt]);
         if (result === 'RECEIPT' && dispatched) {
-          // Detach from this HTTP request: a client leaving now must not mark the running work unknown.
+          // Detach from this HTTP request: a client leaving now must not mark the forwarded work unknown.
           request.signal.removeEventListener('abort', aborted);
-          return json({ requestId: id, state: 'RUNNING', executionDispatched: true, receipt: true, waitedMs: Date.now() - sentAt,
-            detail: 'The phone accepted this request and is still working. It continues without this connection. Read the outcome with requests_get; do not resubmit.',
-            continuation: { tool: 'requests_get', arguments: { requestId: id }, doNotResubmitMutation: true } }, 202);
+          const phone = entry?.phone;
+          const waitedMs = Date.now() - sentAt;
+          const recovery = { tool: 'requests_get', arguments: { requestId: id }, doNotResubmitMutation: true };
+          return json({ requestId: id, receipt: true, executionDispatched: true,
+            observation: phone ? 'PHONE_RECORDED' : 'FORWARDED_AWAITING_PHONE_RESULT',
+            ...(phone ? { phoneState: phone.state, phoneStateObservedAtMs: phone.observedAtMs } : {}),
+            phoneProgressSupported: progressFrames, forwardedAtMs: sentAt, waitedMs,
+            detail: phone
+              ? `The phone durably recorded this request; its last reported state was ${phone.state}. Its final result has not arrived. Read it with requests_get; do not resubmit.`
+              : `The gateway forwarded this request ${Math.round(waitedMs / 1000)} s ago and has no reply. ${progressFrames ? 'The phone has not reported recording it.' : 'This phone build does not report progress.'} It may not have arrived, may be running, or may already have finished. Read it with requests_get. A lookup that does not find it yet is not evidence that it never ran: look again later and do not resubmit.`,
+            continuation: recovery, gatewayTiming: timing() }, 202);
         }
         if (result === 'RECEIPT') return json(await settled);
         const record = result as Record<string, unknown>;
-        // Gateway-to-phone round trip: send to reply, as observed by the Durable Object.
-        return json({ ...record, gatewayTiming: { phoneRoundTripMs: Date.now() - sentAt } });
+        return json({ ...record, gatewayTiming: timing({ phoneRoundTripMs: Date.now() - sentAt }) });
       } catch (error) {
         const code = (error as Error).message;
         if (!dispatched) return notSent(code.endsWith('_NOT_DISPATCHED') ? code : 'DEVICE_SEND_FAILED_NOT_DISPATCHED', 503);
+        const phone = entry?.phone;
         return json({ error: code, requestId: id, executionDispatched: true, outcome: 'UNKNOWN',
-          recovery: { tool: 'requests_get', arguments: { requestId: id }, doNotResubmitMutation: true } }, 504);
+          ...(phone ? { lastPhoneState: phone.state, lastPhoneStateObservedAtMs: phone.observedAtMs } : {}),
+          recovery: { tool: 'requests_get', arguments: { requestId: id }, doNotResubmitMutation: true }, gatewayTiming: timing() }, 504);
       }
       finally {
         clearTimeout(receiptTimer);
@@ -239,8 +258,9 @@ export class DeviceBridge extends DurableObject<Env> {
           if (revision !== await storage.get('catalogRevision'))
             await storage.put({ capabilities: body.capabilities, catalogRevision: revision });
         });
-        socket.serializeAttachment({ ...attachment, ready: true, connectionProbe: body.connectionProbe === true, scopedDiscovery: body.scopedDiscovery === true, revocationReplay: body.revocationReplay === true } satisfies SocketState);
-        socket.send(JSON.stringify({ type: 'hello_ack', protocol: 2, revocationReplay: body.revocationReplay === true }));
+        socket.serializeAttachment({ ...attachment, ready: true, connectionProbe: body.connectionProbe === true, scopedDiscovery: body.scopedDiscovery === true, revocationReplay: body.revocationReplay === true, progressFrames: body.progressFrames === true } satisfies SocketState);
+        // A phone sends progress frames only after this acknowledgement names them, so older Workers never receive one.
+        socket.send(JSON.stringify({ type: 'hello_ack', protocol: 2, revocationReplay: body.revocationReplay === true, progressFrames: body.progressFrames === true }));
       } else if (body.type === 'revocations' && attachment.revocationReplay) {
         const ids: unknown = body.agents;
         if (typeof body.id !== 'string' || body.id.length !== 36 || !Array.isArray(ids) || ids.length < 1 ||
@@ -286,6 +306,11 @@ export class DeviceBridge extends DurableObject<Env> {
         if ([...invitations.values()].filter(v => v.expiresAt > Date.now()).length >= 32 && !invitations.has('pair:' + item.hash)) throw new Error('Pairing limit');
         await this.ctx.storage.put('pair:' + item.hash, item);
         socket.send(JSON.stringify({ type: 'pairing_saved', hash: item.hash }));
+      } else if (body.type === 'progress' && attachment.progressFrames) {
+        // The phone's own durable state for an in-flight request. Late or unknown frames are ignored, never adopted.
+        const pending = this.pending.get(body.id);
+        if (pending?.epoch === attachment.epoch && typeof body.state === 'string' && PHONE_PROGRESS_STATES.has(body.state))
+          pending.phone = { state: body.state, observedAtMs: Date.now() };
       } else if (body.type === 'result' || body.type === 'error') {
         const pending = this.pending.get(body.id);
         if (pending?.epoch === attachment.epoch) {
@@ -478,10 +503,12 @@ export async function serveMcp(request: Request, env: Env, authorization: PhoneA
             const receipt = record.receipt === true && response.status === 202;
             const pending = receipt || (typeof record.state === 'string' && PENDING_STATES.has(record.state));
             // Timing describes this transport attempt, not the stored record: it travels in _meta so an
-            // identical retry still returns an identical record.
+            // identical retry still returns an identical record. toolCallMs starts when this tool callback
+            // runs, after MCP parsing and catalog lookup; bridgeMs is the Durable Object's view of /invoke;
+            // phoneRoundTripMs appears only when a phone reply was observed. None of them is client-observed latency.
             const { gatewayTiming, ...stored } = record;
             record = stored;
-            const _meta = { 'siconnect/timing': { ...(gatewayTiming && typeof gatewayTiming === 'object' ? gatewayTiming : {}), workerMs: Date.now() - startedAt } };
+            const _meta = { 'siconnect/timing': { ...(gatewayTiming && typeof gatewayTiming === 'object' ? gatewayTiming : {}), toolCallMs: Date.now() - startedAt } };
             if (pending && !receipt) record.continuation = { tool: 'requests_get', arguments: { requestId: record.requestId }, doNotResubmitMutation: true,
               ...(record.state === 'AWAITING_APPROVAL' ? { approvalExpiresAtMs: record.approvalExpiresAtMs } : {}) };
             return { content: [{ type: 'text', text: JSON.stringify(record) }], structuredContent: record, _meta,

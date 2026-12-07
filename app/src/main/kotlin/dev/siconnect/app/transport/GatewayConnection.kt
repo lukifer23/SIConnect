@@ -27,6 +27,9 @@ import kotlin.random.Random
 enum class ConnectionState { DISABLED, CONNECTING, AUTHENTICATING, ONLINE, BACKOFF, AUTH_FAILED, BACKGROUND_BLOCKED }
 
 /** Outbound authenticated device socket. Each invocation additionally carries its agent credential. */
+/** Recorded and unfinished. AWAITING_APPROVAL is never sent: submit returns it as the final reply at once. */
+private val PROGRESS_STATES=setOf(RequestState.RECEIVED,RequestState.VALIDATED,RequestState.APPROVED,RequestState.EXECUTING,RequestState.VERIFYING)
+
 class GatewayConnection(private val g: RuntimeGraph) {
     val state=MutableStateFlow(ConnectionState.DISABLED)
     val detail=MutableStateFlow("Remote connection disabled")
@@ -171,6 +174,8 @@ class GatewayConnection(private val g: RuntimeGraph) {
                 val publisher = GatewayHelloPublisher()
                 val receipts = GatewayReceipts()
                 val replay = RevocationReplay()
+                // Set only by this socket's hello_ack: older gateways never receive progress frames.
+                val progressAccepted = java.util.concurrent.atomic.AtomicBoolean()
                 val connectedSocket=client.newWebSocket(request,object:WebSocketListener() {
                     override fun onOpen(ws: WebSocket,r: Response) {
                         if(generation.get()!=epoch) {ws.cancel();done.complete(Unit);return}
@@ -193,6 +198,7 @@ class GatewayConnection(private val g: RuntimeGraph) {
                                 val type=msg["type"]?.jsonPrimitive?.content
                                 if(type=="hello_ack") {
                                     require(msg.getValue("protocol").jsonPrimitive.int>=2) { "Gateway update required" }
+                                    progressAccepted.set(msg["progressFrames"]?.jsonPrimitive?.booleanOrNull==true)
                                     if(existingEnrollment) synchronized(this@GatewayConnection) {
                                         if(generation.get()!=epoch) return@launch
                                         g.settings.completeEnrollment(config,requireNotNull(enrollmentToken))
@@ -265,7 +271,17 @@ class GatewayConnection(private val g: RuntimeGraph) {
                                     val dispatchedAt=android.os.SystemClock.elapsedRealtimeNanos()
                                     val correlation=msg.getValue("id").jsonPrimitive.content
                                     val token=msg.getValue("agentToken").jsonPrimitive.content
-                                    val result=g.remoteInvoke(msg.getValue("request").jsonObject,token)
+                                    // Progress frames report the phone's own durable state while the final result is pending:
+                                    // first right after the record is inserted, then on each committed in-progress transition.
+                                    fun progress(state:RequestState) {
+                                        if(state in PROGRESS_STATES) ws.send(buildJsonObject {put("type","progress");put("id",correlation);put("state",state.name)}.toString())
+                                    }
+                                    val progressWatcher=if(progressAccepted.get()) g.scope.launch(start=CoroutineStart.UNDISPATCHED) {
+                                        g.engine.recordUpdates.collect {if(it.requestId==correlation) progress(it.state)}
+                                    } else null
+                                    val result=try {
+                                        g.remoteInvoke(msg.getValue("request").jsonObject,token,onAdmitted=if(progressAccepted.get()) {record->progress(record.state)} else null)
+                                    } finally {progressWatcher?.cancel()}
                                     val completedAt=android.os.SystemClock.elapsedRealtimeNanos()
                                     val envelope=ResultEnvelope.result(correlation,result)
                                     val encodedAt=android.os.SystemClock.elapsedRealtimeNanos()

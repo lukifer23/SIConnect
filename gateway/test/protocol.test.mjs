@@ -20,11 +20,13 @@ const hash=x=>createHash('sha256').update(x).digest('hex');
 const base='http://127.0.0.1:8788';
 let dir, worker, socket;
 let executions=0;
+let writes=0;
 let output='';
 const storedResults=new Map();
 const storedOperations=new Map();
 const receivedInvocations=new Map();
 let cancellationMessages=0;
+let progressAcknowledged=false;
 const capabilities=()=>[
   {descriptor:{id:'test.echo',version:1,title:'Fixture echo',description:'Test-only protocol peer',risk:'READ_ONLY',inputSchema:{type:'object',properties:{value:{type:'string'}},required:['value'],additionalProperties:false}},availability:'IMPLEMENTED'},
   {descriptor:{id:'test.write',version:1,title:'Fixture write',description:'Test-only disposable memory record',risk:'LOW_IMPACT',inputSchema:{type:'object',properties:{value:{type:'string'}},required:['value'],additionalProperties:false}},availability:'IMPLEMENTED'},
@@ -43,11 +45,17 @@ function respond(peer) {
       return;
     }
     executions++;
+    if(m.request.capabilityId==='test.write') writes++;
     const output=m.request.capabilityId==='requests.get'?storedResults.get(m.request.arguments.requestId):{value:m.request.arguments.value};
     const record={requestId:m.id,state:'SUCCEEDED',result:{output,backend:'TEST_ONLY'}};
     if(m.request.capabilityId==='test.write' || m.request.idempotencyKey) {storedResults.set(m.id,record);storedOperations.set(m.id,operation)}
     if(m.request.arguments.value==='lose-after-commit') {peer.close();return;}
     if(m.request.arguments.value==='hold-after-commit') return;
+    // A phone that durably recorded the request and is still executing, then withholds its reply.
+    if(m.request.arguments.value==='progress-then-hold') {
+      if(progressAcknowledged) for(const state of ['RECEIVED','EXECUTING']) peer.send(JSON.stringify({type:'progress',id:m.id,state}));
+      return;
+    }
     peer.send(JSON.stringify({type:'result',id:m.id,record}));
   });
 }
@@ -393,9 +401,10 @@ test('device disconnect is reported as offline rather than synthetic success',as
 
 async function rehello(extra={}) {
   if(socket.readyState!==WebSocket.OPEN) await reconnectPeer();
-  const ack=new Promise(resolve=>{const l=raw=>{if(JSON.parse(raw).type==='hello_ack'){socket.off('message',l);resolve()}};socket.on('message',l)});
+  const ack=new Promise(resolve=>{const l=raw=>{const m=JSON.parse(raw);if(m.type==='hello_ack'){socket.off('message',l);resolve(m)}};socket.on('message',l)});
   socket.send(JSON.stringify({type:'hello',capabilities:capabilities(),...extra}));
-  await ack;
+  // The peer sends progress only when the gateway acknowledged it, as the phone does.
+  progressAcknowledged=(await ack).progressFrames===true;
 }
 
 test('status distinguishes handshake, silent socket and correlated phone reply without executing a tool', async () => {
@@ -664,32 +673,72 @@ test('a keyed retry reaching a still-running original is a receipt with the orig
     assert.equal(r.structuredContent.continuation.doNotResubmitMutation,true);
   } finally {peer.removeAllListeners('message');respond(peer);await c.close()}
 });
-test('work outlasting the receipt window returns a RUNNING receipt and stays in flight until the phone replies',{timeout:15000},async()=>{
+async function timed(c,args){const started=Date.now();const r=await c.callTool({name:'test_write',arguments:args});return {r,elapsed:Date.now()-started}}
+const lookup={tool:'requests_get',doNotResubmitMutation:true};
+test('a reply withheld after the phone completed is reported as forwarded, never as running, and resolves to one action',{timeout:15000},async()=>{
   await rehello();
   const c=await client(false,otherAgent);const peer=socket;
   try {
-    const started=Date.now();
-    const r=await c.callTool({name:'test_write',arguments:{value:'hold-after-commit',_siconnectOperationKey:'long-running'}});
-    const elapsed=Date.now()-started;
+    const before=writes;
+    const {r,elapsed}=await timed(c,{value:'hold-after-commit',_siconnectOperationKey:'withheld-reply'});
     assert.ok(elapsed>=1400 && elapsed<6000,`receipt after the configured window, not the 130 s hard wait (${elapsed} ms)`);
-    assert.equal(r.isError,false,'still running is not a failure');
     const receipt=r.structuredContent;
-    assert.equal(receipt.state,'RUNNING');assert.equal(receipt.executionDispatched,true);assert.equal(receipt.receipt,true);
-    assert.deepEqual(receipt.continuation,{tool:'requests_get',arguments:{requestId:receipt.requestId},doNotResubmitMutation:true});
-    assert.equal(receivedInvocations.has(receipt.requestId),true,'the phone received it exactly once');
-    const before=executions;
-    const retry=await c.callTool({name:'test_write',arguments:{value:'hold-after-commit',_siconnectOperationKey:'long-running'}});
-    assert.equal(retry.structuredContent.error,'REQUEST_IN_FLIGHT','the gateway still tracks the running original');
-    assert.equal(executions,before,'no second dispatch');
-    // The phone finishes later. Its reply releases the slot; the next identical retry reaches the stored record.
+    assert.equal(r.isError,false,'an early receipt is not a failure');
+    assert.equal(receipt.receipt,true);assert.equal(receipt.executionDispatched,true);
+    assert.equal(receipt.observation,'FORWARDED_AWAITING_PHONE_RESULT');
+    assert.equal(receipt.state,undefined,'the gateway never invents a phone execution state');
+    assert.equal(receipt.phoneState,undefined);assert.equal(receipt.phoneProgressSupported,false);
+    assert.match(receipt.detail,/may already have finished/);assert.doesNotMatch(receipt.detail,/still working|accepted/i);
+    assert.deepEqual(receipt.continuation,{...lookup,arguments:{requestId:receipt.requestId}});
+    assert.equal(writes,before+1,'the fixture phone already completed the action');
+    // The documented continuation reads the completed original while its reply is still withheld.
+    const read=await c.callTool({name:'requests_get',arguments:{requestId:receipt.requestId}});
+    assert.equal(read.structuredContent.result.output.state,'SUCCEEDED');
+    assert.notEqual(read.structuredContent.requestId,receipt.requestId,'the lookup has its own identity');
+    const retry=await c.callTool({name:'test_write',arguments:{value:'hold-after-commit',_siconnectOperationKey:'withheld-reply'}});
+    assert.equal(retry.structuredContent.error,'REQUEST_IN_FLIGHT','the gateway still tracks the forwarded original');
+    // The late reply releases the slot; the next identical retry reaches the stored record without executing again.
     peer.send(JSON.stringify({type:'result',id:receipt.requestId,record:storedResults.get(receipt.requestId)}));
     await new Promise(r=>setTimeout(r,200));
-    const after=await c.callTool({name:'test_write',arguments:{value:'hold-after-commit',_siconnectOperationKey:'long-running'}});
+    const after=await c.callTool({name:'test_write',arguments:{value:'hold-after-commit',_siconnectOperationKey:'withheld-reply'}});
     assert.equal(after.structuredContent.state,'SUCCEEDED');assert.equal(after.structuredContent.requestId,receipt.requestId);
-    assert.equal(executions,before,'the retry returned the original record without executing again');
+    assert.equal(writes,before+1,'one write across receipt, lookup, retries and late reply; the lookup is its own read request');
     const timing=after._meta['siconnect/timing'];
-    assert.equal(typeof timing.phoneRoundTripMs,'number');assert.ok(timing.workerMs>=timing.phoneRoundTripMs);
+    assert.equal(typeof timing.phoneRoundTripMs,'number');assert.ok(timing.bridgeMs>=timing.phoneRoundTripMs);assert.ok(timing.toolCallMs>=timing.bridgeMs);
     assert.equal(after.structuredContent.gatewayTiming,undefined,'timing never enters the stored record');
+    assert.equal(r._meta['siconnect/timing'].phoneRoundTripMs,undefined,'no round trip is claimed for a receipt');
+  } finally {await c.close()}
+});
+test('a phone that reports progress makes the receipt say what it recorded',{timeout:15000},async()=>{
+  await rehello({progressFrames:true});
+  assert.equal(progressAcknowledged,true,'the gateway acknowledged progress frames');
+  const c=await client(false,otherAgent);const peer=socket;
+  try {
+    const {r}=await timed(c,{value:'progress-then-hold',_siconnectOperationKey:'admitted-running'});
+    const receipt=r.structuredContent;
+    assert.equal(receipt.observation,'PHONE_RECORDED');assert.equal(receipt.phoneState,'EXECUTING');
+    assert.equal(receipt.phoneProgressSupported,true);assert.equal(typeof receipt.phoneStateObservedAtMs,'number');
+    assert.match(receipt.detail,/durably recorded/);
+    // A progress frame for an unknown or finished request is ignored, not adopted.
+    peer.send(JSON.stringify({type:'progress',id:'not-in-flight',state:'EXECUTING'}));
+    peer.send(JSON.stringify({type:'result',id:receipt.requestId,record:{requestId:receipt.requestId,state:'SUCCEEDED',result:{output:{value:'done'},backend:'TEST_ONLY'}}}));
+    await new Promise(r=>setTimeout(r,200));
+    assert.equal(socket.readyState,WebSocket.OPEN,'a stray progress frame does not drop the phone');
+  } finally {await c.close();await rehello()}
+});
+test('socket replacement after a receipt keeps one action and the original identity',{timeout:15000},async()=>{
+  await rehello();
+  const c=await client(false,otherAgent);
+  try {
+    const before=writes;
+    const {r}=await timed(c,{value:'hold-after-commit',_siconnectOperationKey:'replaced-socket'});
+    const id=r.structuredContent.requestId;
+    assert.equal(r.structuredContent.observation,'FORWARDED_AWAITING_PHONE_RESULT');
+    await reconnectPeer();
+    // The replaced socket's in-flight entry is released; the identical keyed retry reaches the phone's stored record.
+    const retry=await c.callTool({name:'test_write',arguments:{value:'hold-after-commit',_siconnectOperationKey:'replaced-socket'}});
+    assert.equal(retry.structuredContent.requestId,id);assert.equal(retry.structuredContent.state,'SUCCEEDED');
+    assert.equal(writes,before+1,'the reconnect did not repeat the action');
   } finally {await c.close()}
 });
 test('an identical keyed retry learns its call is in flight even when the agent is at capacity',{timeout:20000},async()=>{

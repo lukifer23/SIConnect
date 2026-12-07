@@ -512,7 +512,7 @@ class RuntimeGraph(val context: Context) {
         val agent=agents.byCredentialHash(hash) ?: return null
         return agent.takeIf { MessageDigest.isEqual(it.tokenSha256.toByteArray(),hash.toByteArray()) && !it.grant.revoked && (it.grant.expiresAtMs?.let {e->e>System.currentTimeMillis()} ?: true) }
     }
-    suspend fun remoteInvoke(body: JsonObject, token: String): RequestRecord {
+    suspend fun remoteInvoke(body: JsonObject, token: String, onAdmitted: ((RequestRecord) -> Unit)? = null): RequestRecord {
         ready.await()
         val agent = authenticate(token) ?: throw SecurityException("Invalid or revoked agent credential")
         require(body.keys.all { it in setOf("requestId", "traceId", "capabilityId", "arguments", "idempotencyKey", "expiresAtMs") }) { "Unsupported invocation field" }
@@ -522,7 +522,7 @@ class RuntimeGraph(val context: Context) {
             agentId=agent.grant.agentId, capabilityId=body.getValue("capabilityId").jsonPrimitive.content,
             arguments=(body["arguments"] as? JsonObject) ?: JsonObject(emptyMap()),
             idempotencyKey=(body["idempotencyKey"] as? JsonPrimitive)?.content,
-            expiresAtMs=(body["expiresAtMs"] as? JsonPrimitive)?.longOrNull), Origin.REMOTE)
+            expiresAtMs=(body["expiresAtMs"] as? JsonPrimitive)?.longOrNull), Origin.REMOTE, onAdmitted=onAdmitted)
     }
 }
 

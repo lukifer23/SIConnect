@@ -146,7 +146,9 @@ class ExecutionEngine(
      * With [awaitCompletion] false, execution remains owned by the engine scope and this returns
      * after durable admission. Callers can release their own locks before waiting via [await].
      */
-    suspend fun submit(req: InvocationRequest, origin: Origin = Origin.REMOTE, awaitCompletion: Boolean = true): RequestRecord {
+    /** [onAdmitted] runs once, right after this request's own record is durably inserted (not for duplicates). */
+    suspend fun submit(req: InvocationRequest, origin: Origin = Origin.REMOTE, awaitCompletion: Boolean = true,
+                       onAdmitted: ((RequestRecord) -> Unit)? = null): RequestRecord {
         val now = clock.nowMs()
         val capability = registry.get(req.capabilityId)
         val version = capability?.descriptor?.version ?: 0
@@ -186,6 +188,7 @@ class ExecutionEngine(
                 ?: req.idempotencyKey?.let { store.findByIdempotencyKey(req.agentId, it) }
                 ?: error("insert conflict without existing record"))
         }
+        onAdmitted?.let { notify -> runCatching { notify(record) } }
         if (capability == null) return fail(record, "UNKNOWN_CAPABILITY", "No capability '${req.capabilityId}'")
         if (now >= record.expiresAtMs) return transition(record, RequestState.EXPIRED, "request.expired") { it }
 

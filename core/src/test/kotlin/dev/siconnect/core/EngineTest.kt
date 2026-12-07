@@ -55,6 +55,18 @@ class EngineTest {
         assertEquals(0, write.executions.get())
     }
 
+    @Test fun admissionIsReportedOnceAfterTheRecordIsStoredAndNeverForADuplicate() {
+        val seen = mutableListOf<Pair<RequestState, RequestRecord?>>()
+        val request = InvocationRequest(agentId = "writer", capabilityId = "device.status", idempotencyKey = "admitted-once")
+        val first = runBlocking { engine.submit(request, onAdmitted = { seen += it.state to store.get(it.requestId) }) }
+        assertEquals(RequestState.SUCCEEDED, first.state)
+        assertEquals(1, seen.size)
+        assertEquals(RequestState.RECEIVED, seen.single().first)
+        assertEquals(first.requestId, seen.single().second?.requestId, "the record was durable when admission was reported")
+        runBlocking { engine.submit(request.copy(requestId = "another-id"), onAdmitted = { seen += it.state to null }) }
+        assertEquals(1, seen.size, "a keyed duplicate returns the original without a second admission")
+    }
+
     @Test fun toolNameResolvesToCapability() {
         assertEquals(RequestState.SUCCEEDED, submit("reader", "device_status").state)
     }
