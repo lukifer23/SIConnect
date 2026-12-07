@@ -158,16 +158,42 @@ export class DeviceBridge extends DurableObject<Env> {
       const aborted = () => {
         this.pending.get(id)?.reject(new Error(dispatched ? 'CLIENT_DISCONNECTED_UNKNOWN_OUTCOME' : 'CLIENT_DISCONNECTED_NOT_DISPATCHED'));
       };
+      // The phone keeps executing past any HTTP client timeout (the MCP SDK defaults to 60 s). After
+      // receiptAfter the agent gets a RUNNING receipt naming the request to continue; the in-flight
+      // entry stays until the phone replies or the hard deadline passes, so identical retries still
+      // learn REQUEST_IN_FLIGHT and the per-agent cap still counts the work.
+      const receiptAfter = Math.max(1_000, Number(this.env.RECEIPT_AFTER_MS ?? 25_000) || 25_000);
+      let sentAt = 0;
+      const settled = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('GATEWAY_TIMEOUT_UNKNOWN_OUTCOME')), Math.min(expiry - Date.now(), 130_000));
+        this.pending.set(id, { epoch, agentId: body.agentId, resolve, reject, timer });
+        request.signal.addEventListener('abort', aborted, { once: true });
+        if (request.signal.aborted) { aborted(); return; }
+        try { socket.send(envelope); } catch { reject(new Error('DEVICE_SEND_FAILED_NOT_DISPATCHED')); return; }
+        dispatched = true; sentAt = Date.now();
+      });
+      // Whoever finishes, the entry is released exactly once, when the phone's own outcome is known.
+      const release = () => {
+        const entry = this.pending.get(id);
+        if (entry) clearTimeout(entry.timer);
+        this.pending.delete(id);
+      };
+      settled.then(release, release);
+      let receiptTimer: ReturnType<typeof setTimeout> | undefined;
+      const receipt = new Promise<'RECEIPT'>(resolve => { receiptTimer = setTimeout(() => resolve('RECEIPT'), receiptAfter); });
       try {
-        const result = await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error('GATEWAY_TIMEOUT_UNKNOWN_OUTCOME')), Math.min(expiry - Date.now(), 130_000));
-          this.pending.set(id, { epoch, agentId: body.agentId, resolve, reject, timer });
-          request.signal.addEventListener('abort', aborted, { once: true });
-          if (request.signal.aborted) { aborted(); return; }
-          try { socket.send(envelope); } catch { reject(new Error('DEVICE_SEND_FAILED_NOT_DISPATCHED')); return; }
-          dispatched = true;
-        });
-        return json(result);
+        const result = await Promise.race([settled, receipt]);
+        if (result === 'RECEIPT' && dispatched) {
+          // Detach from this HTTP request: a client leaving now must not mark the running work unknown.
+          request.signal.removeEventListener('abort', aborted);
+          return json({ requestId: id, state: 'RUNNING', executionDispatched: true, receipt: true, waitedMs: Date.now() - sentAt,
+            detail: 'The phone accepted this request and is still working. It continues without this connection. Read the outcome with requests_get; do not resubmit.',
+            continuation: { tool: 'requests_get', arguments: { requestId: id }, doNotResubmitMutation: true } }, 202);
+        }
+        if (result === 'RECEIPT') return json(await settled);
+        const record = result as Record<string, unknown>;
+        // Gateway-to-phone round trip: send to reply, as observed by the Durable Object.
+        return json({ ...record, gatewayTiming: { phoneRoundTripMs: Date.now() - sentAt } });
       } catch (error) {
         const code = (error as Error).message;
         if (!dispatched) return notSent(code.endsWith('_NOT_DISPATCHED') ? code : 'DEVICE_SEND_FAILED_NOT_DISPATCHED', 503);
@@ -175,9 +201,7 @@ export class DeviceBridge extends DurableObject<Env> {
           recovery: { tool: 'requests_get', arguments: { requestId: id }, doNotResubmitMutation: true } }, 504);
       }
       finally {
-        const entry = this.pending.get(id);
-        if (entry) clearTimeout(entry.timer);
-        this.pending.delete(id);
+        clearTimeout(receiptTimer);
         request.signal.removeEventListener('abort', aborted);
       }
     }
@@ -430,6 +454,7 @@ export async function serveMcp(request: Request, env: Env, authorization: PhoneA
         for (const {id, listing, inputSchema} of tools) {
           server.registerTool(listing.name, {title: listing.title, description: listing.description,
             annotations: listing.annotations, _meta: listing._meta, inputSchema}, async (args, context) => {
+            const startedAt = Date.now();
             const envelope = await invocationEnvelope(authorization, id, args);
             const requestId = String(envelope.request.requestId);
             let response: Response, record: Record<string, unknown>;
@@ -449,10 +474,17 @@ export async function serveMcp(request: Request, env: Env, authorization: PhoneA
             }
             // A pending phone record (awaiting approval, or a keyed retry reaching a still-running original)
             // is a receipt, not a failure: it names the original request to poll and never to resubmit.
-            const pending = typeof record.state === 'string' && PENDING_STATES.has(record.state);
-            if (pending) record.continuation = { tool: 'requests_get', arguments: { requestId: record.requestId }, doNotResubmitMutation: true,
+            // A RUNNING receipt is the gateway's: the phone is still working after the bounded wait.
+            const receipt = record.receipt === true && response.status === 202;
+            const pending = receipt || (typeof record.state === 'string' && PENDING_STATES.has(record.state));
+            // Timing describes this transport attempt, not the stored record: it travels in _meta so an
+            // identical retry still returns an identical record.
+            const { gatewayTiming, ...stored } = record;
+            record = stored;
+            const _meta = { 'siconnect/timing': { ...(gatewayTiming && typeof gatewayTiming === 'object' ? gatewayTiming : {}), workerMs: Date.now() - startedAt } };
+            if (pending && !receipt) record.continuation = { tool: 'requests_get', arguments: { requestId: record.requestId }, doNotResubmitMutation: true,
               ...(record.state === 'AWAITING_APPROVAL' ? { approvalExpiresAtMs: record.approvalExpiresAtMs } : {}) };
-            return { content: [{ type: 'text', text: JSON.stringify(record) }], structuredContent: record,
+            return { content: [{ type: 'text', text: JSON.stringify(record) }], structuredContent: record, _meta,
               isError: !response.ok || (record.state !== 'SUCCEEDED' && !pending) };
           });
         }

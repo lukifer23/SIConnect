@@ -63,7 +63,7 @@ before(async()=>{
   const config={name:'siconnect-protocol-test',main:resolve('src/index.ts'),compatibility_date:'2026-10-20',compatibility_flags:['nodejs_compat','global_fetch_strictly_public','enable_request_signal'],
     kv_namespaces:[{binding:'OAUTH_KV',id:'00000000000000000000000000000000'}],
     durable_objects:{bindings:[{name:'DEVICES',class_name:'DeviceBridge'}]},migrations:[{tag:'v1',new_sqlite_classes:['DeviceBridge']}],
-    vars:{PUBLIC_ORIGIN:base,DEVICE_ENROLL_TOKEN:enrollment,AGENTS_JSON:JSON.stringify([{id:'test-agent',deviceId:'test-device',tokenSha256:hash(agent),expiresAt:Date.now()+3600000},{id:'revoked-agent',deviceId:'test-device',tokenSha256:hash(revokedAgent),expiresAt:Date.now()+3600000},{id:'replay-agent',deviceId:'test-device',tokenSha256:hash(replayAgent),expiresAt:Date.now()+3600000},{id:'second-agent',deviceId:'test-device',tokenSha256:hash(otherAgent),expiresAt:Date.now()+3600000},{id:'capacity-agent',deviceId:'test-device',tokenSha256:hash(capacityAgent),expiresAt:Date.now()+3600000}])}};
+    vars:{PUBLIC_ORIGIN:base,DEVICE_ENROLL_TOKEN:enrollment,RECEIPT_AFTER_MS:'1500',AGENTS_JSON:JSON.stringify([{id:'test-agent',deviceId:'test-device',tokenSha256:hash(agent),expiresAt:Date.now()+3600000},{id:'revoked-agent',deviceId:'test-device',tokenSha256:hash(revokedAgent),expiresAt:Date.now()+3600000},{id:'replay-agent',deviceId:'test-device',tokenSha256:hash(replayAgent),expiresAt:Date.now()+3600000},{id:'second-agent',deviceId:'test-device',tokenSha256:hash(otherAgent),expiresAt:Date.now()+3600000},{id:'capacity-agent',deviceId:'test-device',tokenSha256:hash(capacityAgent),expiresAt:Date.now()+3600000}])}};
   await writeFile(join(dir,'wrangler.json'),JSON.stringify(config),{mode:0o600});
   worker=spawn(resolve('node_modules/.bin/wrangler'),['dev','--config',join(dir,'wrangler.json'),'--port','8788','--ip','127.0.0.1','--local'],{env:{...process.env,WRANGLER_SEND_METRICS:'false'},stdio:['ignore','pipe','pipe']});
   worker.stdout.on('data',b=>{output+=b}); worker.stderr.on('data',b=>{output+=b});
@@ -663,6 +663,34 @@ test('a keyed retry reaching a still-running original is a receipt with the orig
     assert.equal(r.structuredContent.continuation.arguments.requestId,r.structuredContent.requestId);
     assert.equal(r.structuredContent.continuation.doNotResubmitMutation,true);
   } finally {peer.removeAllListeners('message');respond(peer);await c.close()}
+});
+test('work outlasting the receipt window returns a RUNNING receipt and stays in flight until the phone replies',{timeout:15000},async()=>{
+  await rehello();
+  const c=await client(false,otherAgent);const peer=socket;
+  try {
+    const started=Date.now();
+    const r=await c.callTool({name:'test_write',arguments:{value:'hold-after-commit',_siconnectOperationKey:'long-running'}});
+    const elapsed=Date.now()-started;
+    assert.ok(elapsed>=1400 && elapsed<6000,`receipt after the configured window, not the 130 s hard wait (${elapsed} ms)`);
+    assert.equal(r.isError,false,'still running is not a failure');
+    const receipt=r.structuredContent;
+    assert.equal(receipt.state,'RUNNING');assert.equal(receipt.executionDispatched,true);assert.equal(receipt.receipt,true);
+    assert.deepEqual(receipt.continuation,{tool:'requests_get',arguments:{requestId:receipt.requestId},doNotResubmitMutation:true});
+    assert.equal(receivedInvocations.has(receipt.requestId),true,'the phone received it exactly once');
+    const before=executions;
+    const retry=await c.callTool({name:'test_write',arguments:{value:'hold-after-commit',_siconnectOperationKey:'long-running'}});
+    assert.equal(retry.structuredContent.error,'REQUEST_IN_FLIGHT','the gateway still tracks the running original');
+    assert.equal(executions,before,'no second dispatch');
+    // The phone finishes later. Its reply releases the slot; the next identical retry reaches the stored record.
+    peer.send(JSON.stringify({type:'result',id:receipt.requestId,record:storedResults.get(receipt.requestId)}));
+    await new Promise(r=>setTimeout(r,200));
+    const after=await c.callTool({name:'test_write',arguments:{value:'hold-after-commit',_siconnectOperationKey:'long-running'}});
+    assert.equal(after.structuredContent.state,'SUCCEEDED');assert.equal(after.structuredContent.requestId,receipt.requestId);
+    assert.equal(executions,before,'the retry returned the original record without executing again');
+    const timing=after._meta['siconnect/timing'];
+    assert.equal(typeof timing.phoneRoundTripMs,'number');assert.ok(timing.workerMs>=timing.phoneRoundTripMs);
+    assert.equal(after.structuredContent.gatewayTiming,undefined,'timing never enters the stored record');
+  } finally {await c.close()}
 });
 test('an identical keyed retry learns its call is in flight even when the agent is at capacity',{timeout:20000},async()=>{
   await rehello();

@@ -11,6 +11,8 @@ export interface Env {
   PUBLIC_ORIGIN?: string;
   AGENTS_JSON: string;
   DEVICE_ENROLL_TOKEN: string;
+  /** Optional: milliseconds a tool call waits for the phone before returning a RUNNING receipt (default 25000). */
+  RECEIPT_AFTER_MS?: string;
 }
 export async function sha256(value: string): Promise<string> {
   const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)));
