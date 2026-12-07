@@ -298,7 +298,11 @@ class GatewayConnection(private val g: RuntimeGraph) {
                                 val code=when(e) {is CapabilityException->e.code;is SecurityException->"UNAUTHORIZED";is IllegalArgumentException->"INVALID_REQUEST";else->"UNKNOWN_OUTCOME"}
                                 runCatching {recordEvent(Event(System.currentTimeMillis(),eventType="gateway.protocol_error",deviceId=g.settings.deviceId,errorCode=code,detail="Incoming gateway message could not be processed"))}
                                 val id=runCatching {Json.parseToJsonElement(text).jsonObject["id"]?.jsonPrimitive?.content}.getOrNull()
-                                ws.send(buildJsonObject {put("type","error");put("id",id);put("requestId",id);put("code",code)}.toString())
+                                // Tell the gateway whether a request record exists to reconcile (for example an
+                                // idempotency conflict names the stored original; malformed input stores nothing).
+                                // Unauthenticated callers learn nothing about stored identities.
+                                val stored=if(code=="UNAUTHORIZED" || id==null) null else runCatching {g.requests.get(id)!=null}.getOrNull()
+                                ws.send(buildJsonObject {put("type","error");put("id",id);put("requestId",id);put("code",code);stored?.let {put("recordStored",it)}}.toString())
                             }
                         }
                     }

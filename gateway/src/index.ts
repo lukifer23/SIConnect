@@ -13,6 +13,8 @@ import {DiscoveryReads, type DiscoveryScope} from './discovery.js';
 type SocketState = { epoch: string; ready: boolean; connectionProbe?: boolean; scopedDiscovery?: boolean; revocationReplay?: boolean };
 type Pending = { epoch: string; agentId: string; resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: ReturnType<typeof setTimeout> };
 const encoder = new TextEncoder();
+/** Phone request states that are neither finished nor failed. */
+const PENDING_STATES = new Set(['RECEIVED', 'VALIDATED', 'AWAITING_APPROVAL', 'APPROVED', 'EXECUTING', 'VERIFYING']);
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
 
 export class DeviceBridge extends DurableObject<Env> {
@@ -116,27 +118,39 @@ export class DeviceBridge extends DurableObject<Env> {
     }
     if (path === '/invoke') {
       const body = await request.json() as { agentId: string; agentToken: string; transportExpiresAtMs?: number; request: Record<string, unknown> };
-      if (await this.revoked(body.agentId)) return json({ error: 'AGENT_REVOKED', executionDispatched: false }, 403);
-      const slot = Math.floor(Date.now() / 60_000);
-      const rate = this.rate.get(body.agentId);
-      if (rate?.slot === slot && rate.count >= 60) return json({ error: 'RATE_LIMITED' }, 429);
-      this.rate.set(body.agentId, { slot, count: rate?.slot === slot ? rate.count + 1 : 1 });
-      if (this.rate.size > 1000) this.rate.clear();
+      const id = String(body.request.requestId);
+      // Every reply names the attempt's request ID. executionDispatched:false with safeToRetry means
+      // nothing reached the phone, so a retry cannot duplicate an action (it may still fail the same way).
+      // executionDispatched:true means the phone may hold the original: reconcile, never resubmit.
+      const notSent = (error: string, status: number, extra: Record<string, unknown> = {}) =>
+        json({ error, requestId: id, executionDispatched: false, safeToRetry: true, ...extra }, status);
+      if (await this.revoked(body.agentId)) return json({ error: 'AGENT_REVOKED', requestId: id, executionDispatched: false }, 403);
       const socket = await this.activeSocket();
-      if (!socket) return json({ error: 'DEVICE_OFFLINE', observedAtMs: Date.now(), failureLayer: 'TRANSPORT', executionDispatched: false,
+      if (!socket) return notSent('DEVICE_OFFLINE', 503, { observedAtMs: Date.now(), failureLayer: 'TRANSPORT',
         backendAvailability: 'UNKNOWN',
-        detail: 'No acknowledged phone connection. This attempt was not forwarded; the phone backend state was not measured. Preserve any original request identity while restoring the existing connection.' }, 503);
+        detail: 'No acknowledged phone connection. This attempt was not forwarded; the phone backend state was not measured. Preserve any original request identity while restoring the existing connection.' });
+      // An identical keyed retry of a call still in flight learns that before any capacity limit.
+      if (this.pending.has(id)) return json({ error: 'REQUEST_IN_FLIGHT', requestId: id, executionDispatched: true,
+        recovery: { tool: 'requests_get', arguments: { requestId: id }, doNotResubmitMutation: true } }, 409);
       // Per-agent cap first: one client's abandoned or slow calls must not starve every other agent.
       let ownPending = 0;
       for (const p of this.pending.values()) if (p.agentId === body.agentId) ownPending++;
-      if (ownPending >= 8) return json({ error: 'AGENT_BUSY', executionDispatched: false, detail: 'This agent already has 8 calls in flight on the phone. Wait for them or read their request IDs.' }, 429);
-      if (this.pending.size >= 32) return json({ error: 'DEVICE_BUSY', executionDispatched: false }, 429);
-      const epoch = (socket.deserializeAttachment() as SocketState).epoch;
-      const id = String(body.request.requestId);
-      if (this.pending.has(id)) return json({ error: 'REQUEST_IN_FLIGHT', requestId: id,
-        recovery: { tool: 'requests_get', arguments: { requestId: id }, doNotResubmitMutation: true } }, 409);
+      if (ownPending >= 8) return notSent('AGENT_BUSY', 429, { detail: 'This agent already has 8 calls in flight on the phone. Wait for them or read their request IDs with requests_recent.' });
+      if (this.pending.size >= 32) return notSent('DEVICE_BUSY', 429, { detail: 'The phone has 32 calls in flight. This attempt was not forwarded.' });
+      // Only attempts that would reach the phone count toward its rate limit.
+      const now = Date.now();
+      const slot = Math.floor(now / 60_000);
+      const rate = this.rate.get(body.agentId);
+      if (rate?.slot === slot && rate.count >= 60) return notSent('RATE_LIMITED', 429, { retryAfterMs: (slot + 1) * 60_000 - now });
       const expiry = Number(body.transportExpiresAtMs ?? body.request.expiresAtMs);
-      if (!Number.isFinite(expiry) || expiry <= Date.now()) return json({ error: 'EXPIRED' }, 408);
+      if (!Number.isFinite(expiry) || expiry <= now) return notSent('EXPIRED', 408, { detail: 'The request deadline had passed before it was forwarded.' });
+      const envelope = JSON.stringify({ type: 'invoke', id, agentToken: body.agentToken, request: body.request });
+      const envelopeBytes = encoder.encode(envelope).byteLength;
+      if (envelopeBytes > 131072) return notSent('REQUEST_TOO_LARGE_NOT_DISPATCHED', 413, { limitBytes: 131072, envelopeBytes,
+        detail: 'The serialized phone request exceeds the gateway-to-phone frame limit. Reduce the arguments; retrying unchanged will fail again.' });
+      this.rate.set(body.agentId, { slot, count: rate?.slot === slot ? rate.count + 1 : 1 });
+      if (this.rate.size > 1000) this.rate.clear();
+      const epoch = (socket.deserializeAttachment() as SocketState).epoch;
       // Transport cancellation is not execution cancellation: the action may already
       // have committed. Only the authenticated requests.cancel tool asks the device
       // to stop work. A client must reconcile the original record after losing HTTP.
@@ -150,13 +164,16 @@ export class DeviceBridge extends DurableObject<Env> {
           this.pending.set(id, { epoch, agentId: body.agentId, resolve, reject, timer });
           request.signal.addEventListener('abort', aborted, { once: true });
           if (request.signal.aborted) { aborted(); return; }
-          const envelope = JSON.stringify({ type: 'invoke', id, agentToken: body.agentToken, request: body.request });
-          if (encoder.encode(envelope).byteLength > 131072) { reject(new Error('REQUEST_TOO_LARGE_NOT_DISPATCHED')); return; }
-          socket.send(envelope);
+          try { socket.send(envelope); } catch { reject(new Error('DEVICE_SEND_FAILED_NOT_DISPATCHED')); return; }
           dispatched = true;
         });
         return json(result);
-      } catch (error) { return json({ error: (error as Error).message, requestId: id, recovery: { tool: 'requests_get', arguments: { requestId: id }, doNotResubmitMutation: true } }, 504); }
+      } catch (error) {
+        const code = (error as Error).message;
+        if (!dispatched) return notSent(code.endsWith('_NOT_DISPATCHED') ? code : 'DEVICE_SEND_FAILED_NOT_DISPATCHED', 503);
+        return json({ error: code, requestId: id, executionDispatched: true, outcome: 'UNKNOWN',
+          recovery: { tool: 'requests_get', arguments: { requestId: id }, doNotResubmitMutation: true } }, 504);
+      }
       finally {
         const entry = this.pending.get(id);
         if (entry) clearTimeout(entry.timer);
@@ -250,10 +267,14 @@ export class DeviceBridge extends DurableObject<Env> {
         if (pending?.epoch === attachment.epoch) {
           if (body.type === 'result' && body.record?.requestId !== body.id) throw new Error('Result correlation mismatch');
           if (body.type === 'error' && body.requestId && body.requestId !== body.id) throw new Error('Error correlation mismatch');
+          // Phones from build 37 say whether they stored a record. Without one, nothing can be looked up
+          // or reconciled, so no recovery is offered. Older phones keep the original guidance.
+          const stored = typeof body.recordStored === 'boolean' ? body.recordStored : undefined;
           pending.resolve(body.type === 'result' ? body.record : {
-            error: typeof body.code === 'string' ? body.code : 'DEVICE_ERROR', requestId: body.id,
+            error: typeof body.code === 'string' ? body.code : 'DEVICE_ERROR', requestId: body.id, executionDispatched: true,
             ...(typeof body.executionState === 'string' ? { executionState: body.executionState } : {}),
-            recovery: body.recovery ?? { tool: 'requests_get', arguments: { requestId: body.id }, doNotResubmitMutation: true }
+            ...(stored === false ? { phoneRecordStored: false } : {
+              recovery: body.recovery ?? { tool: 'requests_get', arguments: { requestId: body.id }, doNotResubmitMutation: true } })
           });
         }
       }
@@ -410,15 +431,29 @@ export async function serveMcp(request: Request, env: Env, authorization: PhoneA
           server.registerTool(listing.name, {title: listing.title, description: listing.description,
             annotations: listing.annotations, _meta: listing._meta, inputSchema}, async (args, context) => {
             const envelope = await invocationEnvelope(authorization, id, args);
-            const response = await bridge.fetch(new Request('https://internal/invoke', {
-              // The SDK signal alone does not fire on client disconnect; the platform request signal does (enable_request_signal).
-              method: 'POST', signal: AbortSignal.any([context.mcpReq.signal, request.signal]),
-              body: JSON.stringify(envelope)
-            }));
-            const record = await response.json() as Record<string, unknown>;
-            if (record.state === 'AWAITING_APPROVAL') record.continuation = { tool: 'requests_get', arguments: { requestId: record.requestId }, doNotResubmitMutation: true, approvalExpiresAtMs: record.approvalExpiresAtMs };
+            const requestId = String(envelope.request.requestId);
+            let response: Response, record: Record<string, unknown>;
+            try {
+              response = await bridge.fetch(new Request('https://internal/invoke', {
+                // The SDK signal alone does not fire on client disconnect; the platform request signal does (enable_request_signal).
+                method: 'POST', signal: AbortSignal.any([context.mcpReq.signal, request.signal]),
+                body: JSON.stringify(envelope)
+              }));
+              record = await response.json() as Record<string, unknown>;
+            } catch {
+              // The bridge itself failed (for example an evicted Durable Object). Forwarding is unknown;
+              // the client still gets the identity needed to reconcile instead of a bare text error.
+              const unknown = { error: 'GATEWAY_INTERNAL_UNKNOWN_OUTCOME', requestId, executionDispatched: 'UNKNOWN', outcome: 'UNKNOWN',
+                recovery: { tool: 'requests_get', arguments: { requestId }, doNotResubmitMutation: true } };
+              return { content: [{ type: 'text', text: JSON.stringify(unknown) }], structuredContent: unknown, isError: true };
+            }
+            // A pending phone record (awaiting approval, or a keyed retry reaching a still-running original)
+            // is a receipt, not a failure: it names the original request to poll and never to resubmit.
+            const pending = typeof record.state === 'string' && PENDING_STATES.has(record.state);
+            if (pending) record.continuation = { tool: 'requests_get', arguments: { requestId: record.requestId }, doNotResubmitMutation: true,
+              ...(record.state === 'AWAITING_APPROVAL' ? { approvalExpiresAtMs: record.approvalExpiresAtMs } : {}) };
             return { content: [{ type: 'text', text: JSON.stringify(record) }], structuredContent: record,
-              isError: !response.ok || (record.state !== 'SUCCEEDED' && record.state !== 'AWAITING_APPROVAL') };
+              isError: !response.ok || (record.state !== 'SUCCEEDED' && !pending) };
           });
         }
         const connection = {

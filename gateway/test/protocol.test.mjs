@@ -14,7 +14,7 @@ import { Client as LegacyClient } from '@modelcontextprotocol/sdk/client/index.j
 import { StreamableHTTPClientTransport as LegacyTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
 const secret=()=>randomBytes(32).toString('base64url');
-const replayAgent=secret();
+const replayAgent=secret(), capacityAgent=secret();
 const agent=secret(), otherAgent=secret(), revokedAgent=secret(), device=secret(), enrollment=secret();
 const hash=x=>createHash('sha256').update(x).digest('hex');
 const base='http://127.0.0.1:8788';
@@ -63,7 +63,7 @@ before(async()=>{
   const config={name:'siconnect-protocol-test',main:resolve('src/index.ts'),compatibility_date:'2026-10-20',compatibility_flags:['nodejs_compat','global_fetch_strictly_public','enable_request_signal'],
     kv_namespaces:[{binding:'OAUTH_KV',id:'00000000000000000000000000000000'}],
     durable_objects:{bindings:[{name:'DEVICES',class_name:'DeviceBridge'}]},migrations:[{tag:'v1',new_sqlite_classes:['DeviceBridge']}],
-    vars:{PUBLIC_ORIGIN:base,DEVICE_ENROLL_TOKEN:enrollment,AGENTS_JSON:JSON.stringify([{id:'test-agent',deviceId:'test-device',tokenSha256:hash(agent),expiresAt:Date.now()+3600000},{id:'revoked-agent',deviceId:'test-device',tokenSha256:hash(revokedAgent),expiresAt:Date.now()+3600000},{id:'replay-agent',deviceId:'test-device',tokenSha256:hash(replayAgent),expiresAt:Date.now()+3600000},{id:'second-agent',deviceId:'test-device',tokenSha256:hash(otherAgent),expiresAt:Date.now()+3600000}])}};
+    vars:{PUBLIC_ORIGIN:base,DEVICE_ENROLL_TOKEN:enrollment,AGENTS_JSON:JSON.stringify([{id:'test-agent',deviceId:'test-device',tokenSha256:hash(agent),expiresAt:Date.now()+3600000},{id:'revoked-agent',deviceId:'test-device',tokenSha256:hash(revokedAgent),expiresAt:Date.now()+3600000},{id:'replay-agent',deviceId:'test-device',tokenSha256:hash(replayAgent),expiresAt:Date.now()+3600000},{id:'second-agent',deviceId:'test-device',tokenSha256:hash(otherAgent),expiresAt:Date.now()+3600000},{id:'capacity-agent',deviceId:'test-device',tokenSha256:hash(capacityAgent),expiresAt:Date.now()+3600000}])}};
   await writeFile(join(dir,'wrangler.json'),JSON.stringify(config),{mode:0o600});
   worker=spawn(resolve('node_modules/.bin/wrangler'),['dev','--config',join(dir,'wrangler.json'),'--port','8788','--ip','127.0.0.1','--local'],{env:{...process.env,WRANGLER_SEND_METRICS:'false'},stdio:['ignore','pipe','pipe']});
   worker.stdout.on('data',b=>{output+=b}); worker.stderr.on('data',b=>{output+=b});
@@ -385,6 +385,8 @@ test('device disconnect is reported as offline rather than synthetic success',as
     assert.equal(r.isError,true);assert.equal(r.structuredContent.error,'DEVICE_OFFLINE');
     assert.equal(r.structuredContent.failureLayer,'TRANSPORT');assert.equal(r.structuredContent.executionDispatched,false);
     assert.equal(r.structuredContent.backendAvailability,'UNKNOWN');
+    assert.equal(r.structuredContent.safeToRetry,true);assert.ok(r.structuredContent.requestId,'the attempt identity is reported');
+    assert.equal(r.structuredContent.recovery,undefined,'nothing was stored to reconcile');
   }
   finally {await c.close()}
 });
@@ -619,6 +621,65 @@ test('revocation survives a reconnect and rollover of the phone revocation list'
   try {assert.ok((await c.listTools()).tools.length>0)} finally {await c.close()}
 });
 
+test('an oversized phone request is refused before send with its identity and no reconciliation',async()=>{
+  await rehello();
+  const c=await client();const before=executions;
+  try {
+    // Fits the 131,072-byte MCP body limit but not the gateway-to-phone frame once wrapped with credentials.
+    const r=await c.callTool({name:'test_echo',arguments:{value:'x'.repeat(131072-160)}});
+    assert.equal(r.isError,true);
+    const body=r.structuredContent;
+    assert.equal(body.error,'REQUEST_TOO_LARGE_NOT_DISPATCHED');
+    assert.equal(body.executionDispatched,false);assert.equal(body.safeToRetry,true);
+    assert.equal(body.limitBytes,131072);assert.ok(body.envelopeBytes>131072);
+    assert.equal(body.recovery,undefined,'requests_get would only return NOT_FOUND');
+    assert.equal(receivedInvocations.has(body.requestId),false);assert.equal(executions,before);
+  } finally {await c.close()}
+});
+test('a phone error without a stored record offers no lookup; a stored conflict keeps its recovery',async()=>{
+  await rehello();
+  const c=await client();const peer=socket;
+  peer.removeAllListeners('message');
+  peer.on('message',raw=>{const m=JSON.parse(raw);if(m.type!=='invoke') return;
+    const stored=m.request.arguments.value==='conflict';
+    peer.send(JSON.stringify({type:'error',id:m.id,requestId:m.id,code:stored?'IDEMPOTENCY_CONFLICT':'INVALID_REQUEST',recordStored:stored}))});
+  try {
+    const invalid=(await c.callTool({name:'test_echo',arguments:{value:'malformed'}})).structuredContent;
+    assert.equal(invalid.error,'INVALID_REQUEST');assert.equal(invalid.phoneRecordStored,false);assert.equal(invalid.recovery,undefined);
+    const conflict=(await c.callTool({name:'test_echo',arguments:{value:'conflict'}})).structuredContent;
+    assert.equal(conflict.error,'IDEMPOTENCY_CONFLICT');assert.equal(conflict.recovery.tool,'requests_get');
+    assert.equal(conflict.recovery.arguments.requestId,conflict.requestId);
+  } finally {peer.removeAllListeners('message');respond(peer);await c.close()}
+});
+test('a keyed retry reaching a still-running original is a receipt with the original identity',async()=>{
+  await rehello();
+  const c=await client();const peer=socket;
+  peer.removeAllListeners('message');
+  peer.on('message',raw=>{const m=JSON.parse(raw);if(m.type==='invoke') peer.send(JSON.stringify({type:'result',id:m.id,record:{requestId:m.id,state:'EXECUTING'}}))});
+  try {
+    const r=await c.callTool({name:'test_write',arguments:{value:'long',_siconnectOperationKey:'still-running'}});
+    assert.equal(r.isError,false,'in progress is not a failure');
+    assert.equal(r.structuredContent.continuation.tool,'requests_get');
+    assert.equal(r.structuredContent.continuation.arguments.requestId,r.structuredContent.requestId);
+    assert.equal(r.structuredContent.continuation.doNotResubmitMutation,true);
+  } finally {peer.removeAllListeners('message');respond(peer);await c.close()}
+});
+test('an identical keyed retry learns its call is in flight even when the agent is at capacity',{timeout:20000},async()=>{
+  await rehello();
+  const c=await client(false,capacityAgent);const held=[];
+  try {
+    for(let i=0;i<8;i++) {
+      const controller=new AbortController();
+      held.push({controller,outcome:c.callTool({name:'test_write',arguments:{value:'hold-after-commit',_siconnectOperationKey:`held-${i}`}},{signal:controller.signal}).then(r=>({resolved:r}),e=>({rejected:e}))});
+    }
+    await new Promise(r=>setTimeout(r,300));
+    const retry=await c.callTool({name:'test_write',arguments:{value:'hold-after-commit',_siconnectOperationKey:'held-3'}});
+    assert.equal(retry.structuredContent.error,'REQUEST_IN_FLIGHT');assert.equal(retry.structuredContent.executionDispatched,true);
+    const busy=await c.callTool({name:'test_echo',arguments:{value:'ninth'}});
+    assert.equal(busy.structuredContent.error,'AGENT_BUSY');assert.equal(busy.structuredContent.safeToRetry,true);
+    assert.ok(busy.structuredContent.requestId);
+  } finally {held.forEach(h=>h.controller.abort());await Promise.all(held.map(h=>h.outcome));await c.close()}
+});
 test('one agent with abandoned in-flight calls cannot lock other agents out of the phone',{timeout:20000},async()=>{
   await rehello();
   const c=await client();
