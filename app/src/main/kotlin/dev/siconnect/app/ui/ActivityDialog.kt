@@ -118,7 +118,7 @@ import kotlinx.serialization.json.*
 
 /** Owner wording for a composite request's stored outcome; the request state alone can be a launch receipt. */
 internal fun outcomeLabel(outcome:String):String =
-    runCatching {dev.siconnect.app.termux.CodexPhase.valueOf(outcome).owner}.getOrElse {outcome.lowercase().replace('_',' ').replaceFirstChar {it.uppercase()}}
+    dev.siconnect.app.termux.LEGACY_CODEX_OUTCOMES[outcome] ?: runCatching {dev.siconnect.app.termux.CodexPhase.valueOf(outcome).owner}.getOrElse {outcome.lowercase().replace('_',' ').replaceFirstChar {it.uppercase()}}
 
 /** A Termux callback committed to the journal; it never changes the original request's terminal state. */
 internal fun lateTermuxResult(journal:JsonObject):String? {

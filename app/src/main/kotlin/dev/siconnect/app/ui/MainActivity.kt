@@ -323,7 +323,7 @@ open class MainActivity: androidx.fragment.app.FragmentActivity() {
                 val executionId=when(r.capabilityId) {
                     "termux.execute"->r.requestId.takeIf {r.state==RequestState.UNKNOWN_OUTCOME}
                     "codex.execute"->(output?.get("executionId") as? kotlinx.serialization.json.JsonPrimitive)?.content
-                        ?.takeIf {output["outcome"]?.let {(it as? kotlinx.serialization.json.JsonPrimitive)?.content} in setOf("RUNNING","AWAITING_OWNER_APPROVAL")}
+                        ?.takeIf {output["outcome"]?.let {(it as? kotlinx.serialization.json.JsonPrimitive)?.content} in dev.siconnect.app.termux.CODEX_UNSETTLED_OUTCOMES}
                     else->null
                 } ?: return@produceState
                 val bridge=dev.siconnect.app.termux.TermuxBridge.get(g.context)

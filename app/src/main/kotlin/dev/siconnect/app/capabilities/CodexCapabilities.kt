@@ -72,17 +72,26 @@ fun registerCodexCapabilities(g:RuntimeGraph) {
                 outcome.report==CodexReport.TURN_FAILED -> VerificationStatus.FAILED to "CODEX_REPORTED_FAILURE"
                 else -> VerificationStatus.NOT_VERIFIED to null
             }
+            val dispatchAttempted=output?.get("phase")?.jsonPrimitive?.contentOrNull=="DISPATCHING" || output?.get("dispatchAttemptedAtMs")!=null
             val detail=when(outcome.phase) {
-                CodexPhase.NOT_LAUNCHED -> "Termux child ${child.state.name.lowercase()}${child.errorCode?.let {" ($it)"} ?: ""}; Codex did not run"
-                CodexPhase.AWAITING_OWNER_APPROVAL -> "Launch receipt only: the Termux child is waiting for owner approval and has not run"
-                CodexPhase.RUNNING -> "Launch receipt only: Termux accepted the run; its exit was not observed before this request's deadline"
-                CodexPhase.PROCESS_FAILED -> "Codex process failed; changes it made before failing are not known"
-                CodexPhase.OUTCOME_UNKNOWN -> "Termux child ended without an observable process result"
+                CodexPhase.NOT_LAUNCHED -> "Termux child ${child.state.name.lowercase()}${child.errorCode?.let {" ($it)"} ?: ""}; nothing was sent to Termux and Codex did not run"
+                CodexPhase.AWAITING_OWNER_APPROVAL -> "Launch receipt only: the Termux child is waiting for owner approval; nothing has been sent to Termux"
+                CodexPhase.CHILD_CREATED -> "Launch receipt only: the Termux child exists and is still being checked; nothing has been sent to Termux yet"
+                CodexPhase.ADMITTED_NOT_DISPATCHED -> "Launch receipt only: the Termux child was allowed but not yet sent to Termux; it may still be sent before its deadline"
+                CodexPhase.DISPATCHED_NO_CALLBACK -> "Launch receipt only: SIConnect handed the command to Termux and no result has arrived. Termux reports no start, so it may be running, finished or never started"
+                CodexPhase.PROCESS_FAILED -> "Termux reported the Codex process failed; changes it made before failing are not known"
+                CodexPhase.OUTCOME_UNKNOWN -> "Termux child ended without dispatch or result evidence that settles it"
                 CodexPhase.PROCESS_EXITED -> if(errorCode!=null) "Codex exited but reported a failed turn" else "Codex process exited 0; requested task effects are not independently verified"
             }
+            val childLookup={o:JsonObjectBuilder->o.put("tool","requests_get");o.putJsonObject("arguments") {put("requestId",childId);put("view","STATE")}
+                o.put("doNotResubmitMutation",true)}
             CapabilityResult(buildJsonObject {
                 put("outcome",outcome.phase.name);put("codexReportedTurn",outcome.report.name)
                 put("parentRequestId",ctx.requestId);put("executionId",childId);put("childRequestId",childId);put("childState",child.state.name)
+                put("childDeadlineAtMs",child.expiresAtMs)
+                // Observations, each from its own evidence. Termux has no process-start signal.
+                put("dispatchAttempted",dispatchAttempted);put("callbackReceived",output?.get("callbackReceived")?.jsonPrimitive?.booleanOrNull==true)
+                put("processStartObserved",false)
                 put("awaitingApproval",child.state==RequestState.AWAITING_APPROVAL);put("nativeResult",output ?: JsonNull)
                 child.errorCode?.let {put("childErrorCode",it)};child.errorMessage?.let {put("childErrorMessage",it)}
                 put("jsonlRequested",true);put("jsonlTruncated",output?.get("stdoutTruncated") ?: JsonNull)
@@ -92,16 +101,17 @@ fun registerCodexCapabilities(g:RuntimeGraph) {
                 put("phoneControlGuidance","This launches Codex in Termux. Using SIConnect phone tools from that Codex run requires its own configured MCP connection; this invocation does not pair a client or change credentials.")
                 when(outcome.phase) {
                     CodexPhase.AWAITING_OWNER_APPROVAL -> putJsonObject("continuation") {
-                        put("tool","requests_get");putJsonObject("arguments") {put("requestId",childId)};put("doNotResubmitMutation",true)
-                        child.approvalExpiresAtMs?.let {put("approvalExpiresAtMs",it)}
+                        childLookup(this);child.approvalExpiresAtMs?.let {put("approvalExpiresAtMs",it)}
                     }
-                    CodexPhase.RUNNING -> putJsonObject("continuation") {
+                    CodexPhase.CHILD_CREATED,CodexPhase.ADMITTED_NOT_DISPATCHED -> putJsonObject("continuation") {childLookup(this)}
+                    CodexPhase.DISPATCHED_NO_CALLBACK -> putJsonObject("continuation") {
                         put("tool","termux_result");putJsonObject("arguments") {put("executionId",childId)};put("doNotResubmitMutation",true)
                     }
                     else -> Unit
                 }
                 put("nextStep",when(outcome.phase) {
                     CodexPhase.AWAITING_OWNER_APPROVAL -> "The owner must approve the Termux child on the phone. Poll requests_get for the child; never start another Codex run for this task"
+                    CodexPhase.CHILD_CREATED,CodexPhase.ADMITTED_NOT_DISPATCHED -> "Poll requests_get for the child, then termux_result with this executionId once it was sent; never start another Codex run for this task"
                     CodexPhase.NOT_LAUNCHED -> "Nothing ran. Fix the reported cause before starting a new request"
                     else -> "Read termux_result with this exact executionId for native output or late completion; never repeat an uncertain Codex run"
                 })
