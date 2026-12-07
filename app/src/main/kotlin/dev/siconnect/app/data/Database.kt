@@ -285,6 +285,10 @@ class SqlRequestStore(private val db: SIConnectDb) : RequestStore {
     override fun findByIdempotencyKey(agentId: String, key: String): RequestRecord? =
         query("agent_id = ? AND idempotency_key = ?", arrayOf(agentId, key)).firstOrNull() ?: tombstone("agent_id=? AND idempotency_key=?",arrayOf(agentId,key))
 
+    override fun waitingApprovalCount(agentId: String): Int =
+        db.readableDatabase.rawQuery("SELECT count(*) FROM requests WHERE state=? AND agent_id=?",
+            arrayOf(RequestState.AWAITING_APPROVAL.name, agentId)).use { it.moveToFirst(); it.getInt(0) }
+
     override fun listByStates(states: Set<RequestState>): List<RequestRecord> =
         if (states.isEmpty()) emptyList()
         else query("state IN (${states.joinToString(",") { "?" }})", states.map { it.name }.toTypedArray())

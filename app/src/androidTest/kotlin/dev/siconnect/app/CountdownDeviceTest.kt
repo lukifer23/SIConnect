@@ -14,7 +14,10 @@ class CountdownDeviceTest {
         val g=InstrumentationRegistry.getInstrumentation().targetContext.graph
         g.ready.await()
         suspend fun clock(tool:String,args:JsonObject):JsonObject {
-            val r=g.engine.submit(InvocationRequest(agentId="local-owner",capabilityId="clock.timer_$tool",arguments=args),Origin.LOCAL_OWNER)
+            var r=g.engine.submit(InvocationRequest(agentId="local-owner",capabilityId="clock.timer_$tool",arguments=args),Origin.LOCAL_OWNER)
+            // Starting a timer is MODERATE_IMPACT, above the owner identity's automatic level. The owner's
+            // own approval of this exact action is the product path; grants are never widened for a test.
+            if(r.state==RequestState.AWAITING_APPROVAL) r=g.engine.resolveApproval(r.requestId,true,"local-owner",r.argsHash)
             assertEquals(r.errorMessage,RequestState.SUCCEEDED,r.state)
             return requireNotNull(r.result).output.jsonObject
         }

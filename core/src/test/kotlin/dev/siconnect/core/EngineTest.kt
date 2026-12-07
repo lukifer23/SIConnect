@@ -39,6 +39,22 @@ class EngineTest {
         assertTrue(approvals.requested.isEmpty())
     }
 
+    @Test fun oneAgentsWaitingApprovalsAreCappedWithoutTouchingOthersOrRunningAnything() {
+        repeat(MAX_WAITING_APPROVALS_PER_AGENT) { assertEquals(RequestState.AWAITING_APPROVAL, submit("writer", "apps.uninstall", args("value" to "p$it")).state) }
+        val refused = submit("writer", "apps.uninstall", args("value" to "one-too-many"))
+        assertEquals(RequestState.DENIED, refused.state)
+        assertEquals("APPROVAL_QUEUE_FULL", refused.errorCode)
+        assertEquals(MAX_WAITING_APPROVALS_PER_AGENT, approvals.requested.size, "no owner prompt for the refused request")
+        assertEquals(RequestState.SUCCEEDED, submit("writer", "device.status").state, "Allowed work still runs")
+        grants["second"] = AgentGrant("second", "Second", scopes = listOf("*"))
+        assertEquals(RequestState.AWAITING_APPROVAL, submit("second", "apps.uninstall").state, "Another agent's queue is separate")
+        // Resolving one frees one place.
+        val first = store.listByStates(setOf(RequestState.AWAITING_APPROVAL)).first { it.agentId == "writer" }
+        runBlocking { engine.resolveApproval(first.requestId, false, "owner", first.argsHash) }
+        assertEquals(RequestState.AWAITING_APPROVAL, submit("writer", "apps.uninstall", args("value" to "after-review")).state)
+        assertEquals(0, write.executions.get())
+    }
+
     @Test fun toolNameResolvesToCapability() {
         assertEquals(RequestState.SUCCEEDED, submit("reader", "device_status").state)
     }

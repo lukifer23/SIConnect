@@ -27,6 +27,36 @@ class RecoveryCenterDeviceTest {
         assertEquals(g.startup.stages.value.size,value.getValue("startupStages").jsonArray.size)
         assertFalse(value.containsKey("token"));assertFalse(value.containsKey("gatewayUrl"));assertFalse(value.containsKey("notifications"))
     }
+    @Test fun recoveryStatusExplainsTheCallingAgentsOwnAccessAndWaitingApprovals()=runBlocking {
+        g.ready.await();val id="readiness-${UUID.randomUUID()}";val expires=System.currentTimeMillis()+120_000
+        g.agents.put(AgentRecord(AgentGrant(id,"Disposable readiness check",scopes=listOf("system.recovery_status","notifications.post"),
+            autoApproveUpTo=RiskClass.READ_ONLY,allowSharedScreen=false,expiresAtMs=expires),"",System.currentTimeMillis(),tokenHint="Readiness test only"))
+        var waitingId:String?=null
+        try {
+            // A post above READ_ONLY waits for the owner; it is cancelled below and never shown as approved.
+            val waiting=g.engine.submit(InvocationRequest(agentId=id,capabilityId="notifications.post",arguments=buildJsonObject {
+                put("title","SIConnect disposable readiness check");put("text","Cancelled automatically by a test; nothing is posted")}),Origin.REMOTE)
+            assertEquals(RequestState.AWAITING_APPROVAL,waiting.state);waitingId=waiting.requestId
+            val record=g.engine.submit(InvocationRequest(agentId=id,capabilityId="system.recovery_status"),Origin.REMOTE)
+            assertEquals(record.errorMessage,RequestState.SUCCEEDED,record.state)
+            val value=requireNotNull(record.result).output.jsonObject
+            val agent=value.getValue("agent").jsonObject
+            assertTrue(agent.getValue("grantActive").jsonPrimitive.boolean)
+            assertEquals(expires,agent.getValue("grantExpiresAtMs").jsonPrimitive.long)
+            assertFalse(agent.getValue("sharedScreenAllowed").jsonPrimitive.boolean);assertFalse(agent.getValue("fullControl").jsonPrimitive.boolean)
+            assertEquals("READ_ONLY",agent.getValue("autoApproveUpTo").jsonPrimitive.content)
+            assertEquals(1,agent.getValue("waitingApprovals").jsonPrimitive.int)
+            assertEquals(MAX_WAITING_APPROVALS_PER_AGENT,agent.getValue("waitingApprovalLimit").jsonPrimitive.int)
+            val locked=g.context.getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
+            assertEquals(locked,value.getValue("phoneLocked").jsonPrimitive.boolean)
+            val codes=value.getValue("issues").jsonArray.map {it.jsonObject.getValue("code").jsonPrimitive.content}
+            assertFalse(codes.contains("APPROVAL_QUEUE_FULL"));assertFalse(codes.contains("AGENT_GRANT_EXPIRED"))
+            assertEquals(locked,codes.contains("PHONE_LOCKED"))
+        } finally {
+            waitingId?.let {g.engine.cancel(it,"local-owner")}
+            g.agents.delete(id)
+        }
+    }
     @Test fun fullRemoteGrantCannotRetryOwnerStartupOrRebindOwnerListener()=runBlocking {
         g.ready.await();val id="recovery-policy-${UUID.randomUUID()}"
         g.agents.put(AgentRecord(AgentGrant(id,"Disposable recovery policy",scopes=listOf("*"),fullControl=true,

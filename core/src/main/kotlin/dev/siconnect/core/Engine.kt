@@ -74,6 +74,9 @@ interface RequestStore {
     fun get(requestId: String): RequestRecord?
     fun findByIdempotencyKey(agentId: String, key: String): RequestRecord?
     fun listByStates(states: Set<RequestState>): List<RequestRecord>
+    /** Persistent stores count in SQL; this default suits small in-memory stores. */
+    fun waitingApprovalCount(agentId: String): Int =
+        listByStates(setOf(RequestState.AWAITING_APPROVAL)).count { it.agentId == agentId }
 }
 
 @Serializable
@@ -106,6 +109,9 @@ interface ApprovalGate {
 fun interface AgentDirectory { fun grant(agentId: String): AgentGrant? }
 
 fun interface Clock { fun nowMs(): Long }
+
+/** Waiting approvals one agent may hold. A further request needing approval is denied without running. */
+const val MAX_WAITING_APPROVALS_PER_AGENT = 20
 
 class ExecutionEngine(
     private val deviceId: String,
@@ -210,6 +216,12 @@ class ExecutionEngine(
                 listOfNotNull(decision.reason, capability.availabilityDetail()).joinToString(": "),
             )
             PolicyOutcome.REQUIRE_APPROVAL -> {
+                // One agent cannot bury the owner's review queue. Nothing runs; earlier approvals are untouched.
+                if (store.waitingApprovalCount(record.agentId) >= MAX_WAITING_APPROVALS_PER_AGENT)
+                    return transition(record, RequestState.DENIED, "request.denied") {
+                        it.copy(errorCode = "APPROVAL_QUEUE_FULL", errorMessage =
+                            "This agent already has $MAX_WAITING_APPROVALS_PER_AGENT actions waiting for owner approval. Nothing ran. Wait for the owner to review them, or cancel some with requests_cancel.")
+                    }
                 val approvalExpiry = minOf(record.expiresAtMs, now + approvalTtlMs)
                 val waiting = transition(record, RequestState.AWAITING_APPROVAL, "approval.requested") {
                     it.copy(approvalExpiresAtMs = approvalExpiry)

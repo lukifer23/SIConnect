@@ -29,6 +29,7 @@ class LocalAdbBootstrap(private val context:Context,private val settings:Setting
     private var recoveryCallback:android.net.ConnectivityManager.NetworkCallback?=null
     private var recoveryNetwork:android.net.Network?=null
     private var authorityObserver:Job?=null
+    private var debuggingObserver:android.database.ContentObserver?=null
     val hasLocalPermission:Boolean get()=Build.VERSION.SDK_INT<37 || context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK)==PackageManager.PERMISSION_GRANTED
     val pairedAt:Long get()=identity.pairedAt
     val lastBootstrap:Long get()=identity.lastBootstrap
@@ -45,6 +46,8 @@ class LocalAdbBootstrap(private val context:Context,private val settings:Setting
         recoveryCallback?.let {runCatching {connectivity.unregisterNetworkCallback(it)}}
         recoveryCallback=null;recoveryNetwork=null
         authorityObserver?.cancel();authorityObserver=null
+        debuggingObserver?.let {context.contentResolver.unregisterContentObserver(it)};debuggingObserver=null
+        clearRecoveryNotice()
     }
     @Synchronized private fun observeRecoveryNetwork() {
         if(identity.recover && authorityObserver==null) {
@@ -54,6 +57,13 @@ class LocalAdbBootstrap(private val context:Context,private val settings:Setting
                 }
             }
             authorityObserver?.start()
+        }
+        // Android turns Wireless debugging off across reboots. SIConnect never toggles it (secure setting);
+        // it reconnects as soon as the owner turns it back on.
+        if(debuggingObserver==null && identity.recover) {
+            debuggingObserver=object:android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
+                override fun onChange(selfChange:Boolean) {if(wirelessDebugging()) recoverIfEnabled()}
+            }.also {context.contentResolver.registerContentObserver(android.provider.Settings.Global.getUriFor(ADB_WIFI),false,it)}
         }
         if(recoveryCallback!=null || !identity.recover) return
         val callback=object:android.net.ConnectivityManager.NetworkCallback() {
@@ -86,7 +96,7 @@ class LocalAdbBootstrap(private val context:Context,private val settings:Setting
         if(service?.asBinder()?.isBinderAlive==true) {
             verifyBinder(SystemClock.elapsedRealtime())
         } else {
-            val debugging=android.provider.Settings.Global.getInt(context.contentResolver,"adb_wifi_enabled",0)==1
+            val debugging=wirelessDebugging()
             publish(when {
                 !debugging -> BootstrapStatus(BootstrapPhase.DEBUGGING_DISABLED,"Wireless debugging is disabled. Enable it in Developer options on a trusted Wi-Fi network. Native features remain available.")
                 identity.pairedAt==0L -> BootstrapStatus(BootstrapPhase.PAIRING_REQUIRED,"Pair this phone’s SIConnect host identity with Android Wireless debugging.")
@@ -142,7 +152,8 @@ class LocalAdbBootstrap(private val context:Context,private val settings:Setting
                 delay(delayMs)
                 if(!identity.recover || settings.privilegeBackend!="direct" || !settings.controls.value.privilegedEnabled) return@launch
                 if(DirectAuthority.service?.asBinder()?.isBinderAlive==true) {checkStatus();return@launch}
-                if(identity.pairedAt==0L || android.provider.Settings.Global.getInt(context.contentResolver,"adb_wifi_enabled",0)!=1) {checkStatus();return@launch}
+                if(identity.pairedAt==0L) {checkStatus();return@launch}
+                if(!wirelessDebugging()) {checkStatus();postRecoveryNotice();return@launch}
                 try {bootstrap(null,false);return@launch}
                 catch(e:Exception) {
                     // An individual connection timeout may retry; owner/job cancellation may not.
@@ -241,9 +252,31 @@ class LocalAdbBootstrap(private val context:Context,private val settings:Setting
         check(result.exitCode==0 && !result.timedOut && !result.cancelled && BootstrapContract.shellUid(result.stdout)) {"Binder shell UID verification failed"}
         check(DirectAuthority.service?.asBinder()===service.asBinder() && service.asBinder().isBinderAlive) {"Binder attachment changed during verification"}
         identity.bootstrapped()
+        clearRecoveryNotice()
         lastFailure.value=null
         publish(BootstrapStatus(BootstrapPhase.PRIVILEGED_READY,"Bundled Binder verified UID 2000 with temporary ADB disconnected.",identity=actual,elapsedMs=SystemClock.elapsedRealtime()-start))
     }
+    private fun wirelessDebugging()=android.provider.Settings.Global.getInt(context.contentResolver,ADB_WIFI,0)==1
+    /** One quiet notice while saved recovery waits for the owner; it opens Developer options. */
+    private fun postRecoveryNotice() {
+        val nm=context.getSystemService(android.app.NotificationManager::class.java)
+        if(!nm.areNotificationsEnabled()) return
+        // Once per boot: a dismissed notice stays dismissed across process restarts.
+        val boot=android.provider.Settings.Global.getInt(context.contentResolver,android.provider.Settings.Global.BOOT_COUNT,-1)
+        val shown=context.getSharedPreferences("recovery_notice",Context.MODE_PRIVATE)
+        if(boot>=0 && shown.getInt("boot",-2)==boot) return
+        shown.edit().putInt("boot",boot).apply()
+        val open=android.app.PendingIntent.getActivity(context,RECOVERY_NOTICE,
+            android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT)
+        nm.notify(RECOVERY_NOTICE,android.app.Notification.Builder(context,"connection").setSmallIcon(dev.siconnect.app.R.drawable.ic_stat)
+            .setContentTitle("Advanced device control is paused")
+            .setContentText("Turn on Wireless debugging. SIConnect reconnects with your saved pairing.")
+            .setStyle(android.app.Notification.BigTextStyle().bigText("Android turned off Wireless debugging, so shell and private-display tools are paused. Native background tools still work. Turn on Wireless debugging on this Wi-Fi network and SIConnect reconnects with your saved pairing; no new pairing code is needed."))
+            .setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true).build())
+    }
+    private fun clearRecoveryNotice() {context.getSystemService(android.app.NotificationManager::class.java).cancel(RECOVERY_NOTICE)}
+    private companion object {const val ADB_WIFI="adb_wifi_enabled";const val RECOVERY_NOTICE=882}
     private fun shell(connection:AdbConnection,command:String):String=connection.open("shell,v2,raw:$command").use {stream ->
         val result=stream.openInputStream().use {AdbShellProtocol.read(it)}
         check(result.exitCode==0) {"Bootstrap command exited ${result.exitCode}: ${result.stderr.take(200)}"}
