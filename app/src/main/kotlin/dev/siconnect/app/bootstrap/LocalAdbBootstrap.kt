@@ -26,10 +26,9 @@ class LocalAdbBootstrap(private val context:Context,private val settings:Setting
     private val discovery=LocalAdbDiscovery(context)
     private val operations=BootstrapOperations(scope) {busy->status.update {it.copy(busy=busy)}}
     private val connectivity=context.getSystemService(android.net.ConnectivityManager::class.java)
-    private var recoveryCallback:android.net.ConnectivityManager.NetworkCallback?=null
-    private var recoveryNetwork:android.net.Network?=null
-    private var authorityObserver:Job?=null
-    private var debuggingObserver:android.database.ContentObserver?=null
+    @Volatile private var recoveryNetwork:android.net.Network?=null
+    /** Optional listeners for saved recovery. A refusal is recorded for Recovery, never thrown into startup. */
+    val recoveryObservers=RecoveryObservers()
     val hasLocalPermission:Boolean get()=Build.VERSION.SDK_INT<37 || context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK)==PackageManager.PERMISSION_GRANTED
     val pairedAt:Long get()=identity.pairedAt
     val lastBootstrap:Long get()=identity.lastBootstrap
@@ -42,41 +41,46 @@ class LocalAdbBootstrap(private val context:Context,private val settings:Setting
         recovery.value=identity.recover
         if(enabled) {observeRecoveryNetwork();recoverIfEnabled()} else {stopRecoveryObservers();cancel()}
     }
-    @Synchronized private fun stopRecoveryObservers() {
-        recoveryCallback?.let {runCatching {connectivity.unregisterNetworkCallback(it)}}
-        recoveryCallback=null;recoveryNetwork=null
-        authorityObserver?.cancel();authorityObserver=null
-        debuggingObserver?.let {context.contentResolver.unregisterContentObserver(it)};debuggingObserver=null
+    private fun stopRecoveryObservers() {
+        recoveryObservers.clear();recoveryNetwork=null
         clearRecoveryNotice()
     }
-    @Synchronized private fun observeRecoveryNetwork() {
-        if(identity.recover && authorityObserver==null) {
-            authorityObserver=scope.launch(start=CoroutineStart.LAZY) {
+    private fun observeRecoveryNetwork() {
+        if(!identity.recover) return
+        // Started only after it is recorded: its first emission re-enters recovery, which must see it registered.
+        var backend:Job?=null
+        recoveryObservers.ensure(RecoveryObservers.BACKEND) {
+            val job=scope.launch(start=CoroutineStart.LAZY) {
                 DirectAuthority.status.collect {
                     if(DirectAuthority.service?.asBinder()?.isBinderAlive!=true) recoverIfEnabled()
                 }
             }
-            authorityObserver?.start()
+            backend=job
+            ({job.cancel()})
         }
+        backend?.start()
         // Android turns Wireless debugging off across reboots. SIConnect never toggles it (secure setting);
         // it reconnects as soon as the owner turns it back on.
-        if(debuggingObserver==null && identity.recover) {
-            debuggingObserver=object:android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
+        recoveryObservers.ensure(RecoveryObservers.WIRELESS_DEBUGGING_SETTING) {
+            val observer=object:android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
                 override fun onChange(selfChange:Boolean) {if(wirelessDebugging()) recoverIfEnabled()}
-            }.also {context.contentResolver.registerContentObserver(android.provider.Settings.Global.getUriFor(ADB_WIFI),false,it)}
-        }
-        if(recoveryCallback!=null || !identity.recover) return
-        val callback=object:android.net.ConnectivityManager.NetworkCallback() {
-            override fun onCapabilitiesChanged(network:android.net.Network,capabilities:android.net.NetworkCapabilities) {
-                if(capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) && recoveryNetwork!=network) {
-                    recoveryNetwork=network;recoverIfEnabled()
-                }
             }
-            override fun onLost(network:android.net.Network) {if(recoveryNetwork==network) recoveryNetwork=null}
+            context.contentResolver.registerContentObserver(android.provider.Settings.Global.getUriFor(ADB_WIFI),false,observer)
+            ({context.contentResolver.unregisterContentObserver(observer)})
         }
-        connectivity.registerNetworkCallback(android.net.NetworkRequest.Builder()
-            .addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI).build(),callback)
-        recoveryCallback=callback
+        recoveryObservers.ensure(RecoveryObservers.WIFI_NETWORK) {
+            val callback=object:android.net.ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(network:android.net.Network,capabilities:android.net.NetworkCapabilities) {
+                    if(capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) && recoveryNetwork!=network) {
+                        recoveryNetwork=network;recoverIfEnabled()
+                    }
+                }
+                override fun onLost(network:android.net.Network) {if(recoveryNetwork==network) recoveryNetwork=null}
+            }
+            connectivity.registerNetworkCallback(android.net.NetworkRequest.Builder()
+                .addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI).build(),callback)
+            ({connectivity.unregisterNetworkCallback(callback)})
+        }
     }
     fun resetIdentityFromOwner()=launch {
         stopRecoveryObservers()

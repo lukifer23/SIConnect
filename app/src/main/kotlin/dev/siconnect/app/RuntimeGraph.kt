@@ -118,7 +118,8 @@ class RuntimeGraph(val context: Context) {
             if (BuildConfig.DEBUG) { local = LocalEndpoint(this@RuntimeGraph).also { it.start() } }
             updateStartupHealth()
             android.util.Log.i("SIConnect","startup admission ready ${processAgeMs()} ms after process start")
-            bootstrap.recoverIfEnabled()
+            // Saved backend recovery is optional: its failure must never make startup exceptional.
+            runCatching {bootstrap.recoverIfEnabled()}.onFailure {android.util.Log.w("SIConnect","saved backend recovery did not start: ${it.javaClass.simpleName}")}
         }
         // Restoration re-reads each identity under its own lock and never blocks request admission or the gateway.
         restored = scope.async {

@@ -45,6 +45,8 @@ internal suspend fun recoverySnapshot(g:RuntimeGraph,agentId:String):JsonObject=
         })
         put("phoneInteractive",interactive);put("phoneLocked",keyguard.isKeyguardLocked)
         backendSetup?.let {put("backendSetupPhase",it.phase.name)}
+        val observerFailures=g.bootstrap.recoveryObservers.failures.value
+        if(observerFailures.isNotEmpty()) put("recoveryObserverFailures",buildJsonObject {observerFailures.forEach {(k,v)->put(k,v)}})
         put("observedAtMs",System.currentTimeMillis());put("gatewayEnabled",gatewayEnabled);put("gatewayState",g.gateway.state.value.name)
         put("remoteActionsEnabled",controls.remoteExecutionEnabled);put("advancedControlsEnabled",controls.privilegedEnabled)
         put("selectedBackend",g.privileged.kind.name);put("selectedBackendAvailable",g.privileged.available())
@@ -67,6 +69,7 @@ internal suspend fun recoverySnapshot(g:RuntimeGraph,agentId:String):JsonObject=
                     issue("WIRELESS_DEBUGGING_OFF","Android turned off Wireless debugging (it does so across reboots), so shell and private-display tools are paused. The owner turns it back on; SIConnect then reconnects with the saved pairing.","ENABLE_WIRELESS_DEBUGGING")
                 else issue("SELECTED_BACKEND_UNAVAILABLE","The selected device-control backend is not connected.","ADVANCED_SETUP")
             }
+            if(observerFailures.isNotEmpty()) issue("RECOVERY_OBSERVER_UNAVAILABLE","Android refused ${observerFailures.keys.joinToString()} for saved backend recovery. Recovery still runs at startup and on owner retry, but may not react to that change by itself.","ADVANCED_SETUP","INFO")
             if(grant==null || grant.revoked) issue("AGENT_NOT_AUTHORIZED","This agent has no active grant on the phone.","OWNER_REVIEW_AGENT")
             else if(grant.expiresAtMs?.let {it<=now}==true) issue("AGENT_GRANT_EXPIRED","This agent's saved access has expired.","OWNER_REVIEW_AGENT")
             if(waiting>=MAX_WAITING_APPROVALS_PER_AGENT) issue("APPROVAL_QUEUE_FULL","This agent has $waiting actions waiting for owner approval; further actions needing approval are refused until some are reviewed or cancelled.","WAIT_FOR_OWNER_OR_CANCEL")
