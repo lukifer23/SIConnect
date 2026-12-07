@@ -1,15 +1,35 @@
 # Status
 
-Updated November 21, 2026. This is the single current status page. Dated reports in [history](history/) keep their original versions, measurements and limits; they are not re-verification of the current source.
+Updated December 6, 2026. This is the single current status page. Dated reports in [history](history/) keep their original versions, measurements and limits; they are not re-verification of the current source.
 
 ## Current build
 
 | Item | Value |
 | --- | --- |
-| Android source build | **0.6.0-dev.28 / versionCode 36**. Last verified phone installation is build 35. |
-| Main SQLite schema | **16** (adds a permanent, sequenced revocation journal); Termux journal **1**; Clock journal **1** |
-| Phone capabilities | **113** registered descriptors in the build 36 host contract test |
-| Gateway | Worker version `fe3d1b13-dc85-4df9-937f-76e7893e6ff4` deployed November 20 (US Central). Previous version `d540df34-ac5d-46eb-8b0c-164a58cb2c3e`. |
+| Android source build | **0.6.0-dev.29 / versionCode 37**, installed in place on the Fold on December 6 with the existing debug signer. |
+| Main SQLite schema | **17** (adds a per-agent reminder history index and a request `outcome` projection); Termux journal **1**; Clock journal **1** |
+| Phone capabilities | **113** registered descriptors (host contract test and installed registry on build 37) |
+| Gateway | Last recorded deployment: Worker version `fe3d1b13-dc85-4df9-937f-76e7893e6ff4`, November 20 (US Central). The December 6 Worker source changes below are **not deployed**; deployment needs the owner’s direction. |
+
+Build 37 is a daily-driver reliability pass:
+
+- **Startup.** The gateway connects once the database, identities, screen ownership, backend and in-flight executions are ready. Workflow defaults, audit history, saved automations and reminders restore afterwards, once per process. Each stage logs its duration. Boot and package-update broadcasts no longer repeat restoration.
+- **Engine.** Provider availability probes and policy checks run outside the engine’s global lock. A slow document provider no longer delays other agents’ calls or the owner’s cancellations.
+- **Reminders.** Restoration and `reminders.list` read only the requesting agent’s rows in SQLite. They no longer decode every agent’s history. `reminders_list` accepts `view: UPCOMING` or `HISTORY` with `limit` and an opaque `cursor`. Without `view` it returns the original array.
+- **Countdowns.** The open countdown updates as it fires or settles. Cancelling reports the stored state and says “cancelled” only when the countdown was cancelled.
+- **`codex.execute` launch outcomes.** The result reports an explicit `outcome`:
+  - `NOT_LAUNCHED`: a denied or rejected child is a failure with nothing run.
+  - `AWAITING_OWNER_APPROVAL`
+  - `RUNNING`
+  - `PROCESS_FAILED`
+  - `PROCESS_EXITED`: task effects are unverified.
+  - `OUTCOME_UNKNOWN`
+
+  It also reports `codexReportedTurn` from Codex’s own JSONL and a `continuation` call. Activity shows the outcome and any late Termux result.
+- **Weather.** `latitude` and `longitude` must be supplied together. A lone coordinate is no longer mixed with half of the saved location.
+- **Background classification.** The Tool Catalog’s Background filter now includes tools that run natively in the background for some inputs, such as `clock.timer_start` with only a duration. Workflow previews ask each step’s capability for fixed inputs. Steps whose inputs are known only at run time show as conditional. Discovery, the catalog and previews share one rule.
+- **Owner review.** Home and Agents load each agent’s five oldest waiting approvals and exact counts. Before, they decoded every waiting approval on each refresh. The selected review still loads its full record.
+- **Gateway failure semantics (Worker source, not deployed).** Every `/invoke` failure carries the attempt’s `requestId`. Failures before forwarding report `executionDispatched: false` and `safeToRetry: true`. These are offline, busy, rate-limited, expired, oversized (`REQUEST_TOO_LARGE_NOT_DISPATCHED`, 413) and send failures. Failures after forwarding report `executionDispatched: true`, `outcome: UNKNOWN` and a `requests_get` recovery. A phone error that stored no record says `phoneRecordStored: false` and offers no recovery.
 
 Build 36 and the matching Worker source negotiate per-agent discovery and acknowledged revocation pages. The phone checks the requesting agent’s existing credential and current scope when the client lists tools. The Worker retains just the connection diagnostic if it cannot confirm scope. The phone independently checks each invocation. Pairing acknowledgements belong to the socket that published the invitation. The deployment ID above identifies the previous live Worker. Build 36 has host verification only.
 
@@ -37,12 +57,13 @@ The named Cloudflare Tunnel **SIConnect** showed **Healthy** with **No routes**.
 
 | Suite | Result |
 | --- | --- |
-| Core (JVM) | 92 pass |
-| Android JVM unit | 157 pass |
+| Core (JVM) | 95 pass |
+| Android JVM unit | 164 pass |
 | Embedded ADB | 2 pass |
 | Python tools | 13 pass |
-| Gateway (local SDK v1/v2 protocol, test-only device peer) | 31 pass with the exported Android catalog |
-| Lint | 0 errors |
+| Gateway (local SDK v1/v2 protocol, test-only device peer) | 35 pass with the exported Android catalog |
+| Lint | 0 errors, 97 warnings; release debug isolation passes |
+| Physical, code 37 | Installed in place on the Fold (signer SHA-256 matched before install; data preserved). Process start to gateway acknowledgement: 1036, 993 and 853 ms, against 2080, 1857 and 1567 ms for build 35 on the same boot. Startup admission was ready about 230 ms after process start. Instrumentation on disposable databases and disposable agents: reminder paging and query plans over 4,000 retained rows; the schema 16→17 upgrade; bounded waiting approvals; the Codex child-policy cases; legacy upgrades; proposals; retention; discovery; and per-input catalog classification. The Accessibility service stayed bound. |
 | Host, code 36 | The Worker accepted all 113 Android descriptors, accepted the 128-entry boundary and rejected 129. Two independent credentials received different tool lists and observed a changed grant. An unavailable scope retained the connection diagnostic. Closing one socket left the replacement pairing receipt intact. A host SQLite migration replayed 603 identities in ten pages after reopening the database. |
 | Physical, code 35 | The Fold acknowledged the existing Worker connection after the final in-place wireless install at 00:56:47 UTC on November 21. Both provider identities remained active and five remote identities remained revoked. Eleven device tests passed, covering revocations, credential preservation and legacy migrations. Build 35 provider-side calls are unverified. See the [matched restart measurements](performance.md). |
 | Hosted status, code 34 | Grok Bot called `siconnect_connection` through its existing OAuth session. The Worker reported `UNSUPPORTED` on build 33. After an in-place update over wireless debugging, the background bridge restarted and Grok reported `RESPONDED`, `phoneSessionAcknowledged: true` and `executionDispatched: false`. SIConnect’s owner UI was not opened for the test. |
@@ -76,6 +97,12 @@ Run these on the physical phone with the existing signer. Do not reset data, bro
   - the custom-workflow grant;
   - genuine biometric cancellation.
 - **Native journeys.** Test Calendar writes against a dedicated writable test calendar only. Reuse the selected disposable SAF root. Verify one configured weather/reminder journey and Maps departure/arrival end to end.
+- **Build 37 device tests that need owner setup:**
+  - `RuntimeDeviceTest`’s three shell cases need the bundled backend authorized for this boot.
+  - `ClockNativeDeviceTest` needs the owner’s coordination for a real Clock timer.
+  - `CountdownDeviceTest` submits as `local-owner` and expects no approval. The device owner’s automatic-approval level is LOW_IMPACT and `clock.timer_start` is MODERATE_IMPACT, so the test waits for approval. This test expectation predates build 37.
+  - `HealthAlertDeviceTest`’s battery case needs the phone unplugged and at 98% or below; it was at 100% on USB.
+- **Gateway deployment.** Deploy the December 6 Worker failure semantics only with the owner’s direction. Then check `executionDispatched`/`safeToRetry` replies through a real client.
 - **Build-27 items still pending:**
   - `messages.recent` limits and cleanup.
   - `codex.execute` with a real bounded request.

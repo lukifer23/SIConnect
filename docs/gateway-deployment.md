@@ -96,7 +96,19 @@ The guarantee depends on the phone retaining its request/idempotency identity; i
 
 ## Failure boundaries and live acceptance
 
-`DEVICE_OFFLINE` now includes `failureLayer: TRANSPORT`, `executionDispatched: false` for that attempt, and `backendAvailability: UNKNOWN`. It does not establish a stopped privileged daemon. Preserve prior operation identity and use the existing connection; do not re-pair agents or add a companion based on this error.
+Every `/invoke` failure names the attempt’s `requestId` and whether it reached the phone. This applies to the Worker source from December 6; check that the deployed version includes it before relying on these fields.
+
+| Reply | Meaning |
+| --- | --- |
+| `executionDispatched: false`, `safeToRetry: true` | The attempt was never forwarded. Nothing could have executed. Codes: `DEVICE_OFFLINE` (503), `AGENT_BUSY`/`DEVICE_BUSY`/`RATE_LIMITED` (429, `retryAfterMs` when known), `EXPIRED` (408), `REQUEST_TOO_LARGE_NOT_DISPATCHED` (413, with `limitBytes` and `envelopeBytes`; the envelope limit is 128 KiB), `DEVICE_SEND_FAILED_NOT_DISPATCHED` and `CLIENT_DISCONNECTED_NOT_DISPATCHED` (503). |
+| `AGENT_REVOKED` (403) | Not forwarded. Stop; the owner revoked this agent. |
+| `REQUEST_IN_FLIGHT` (409), `executionDispatched: true` | The same request ID is already running. Read it with `requests_get`. |
+| `executionDispatched: true`, `outcome: UNKNOWN` (504) | Forwarded, and the reply was lost (`GATEWAY_TIMEOUT_UNKNOWN_OUTCOME`, `CLIENT_DISCONNECTED_UNKNOWN_OUTCOME`). Recover with the included `requests_get`; never resubmit a mutation. |
+| Phone error with `phoneRecordStored: false` | The phone rejected the call before storing a record, so no recovery lookup is offered. |
+
+Only attempts that were actually forwarded count toward the per-agent rate limit.
+
+`DEVICE_OFFLINE` also includes `failureLayer: TRANSPORT` and `backendAvailability: UNKNOWN`. It does not establish a stopped privileged daemon. Preserve prior operation identity and use the existing connection; do not re-pair agents or add a companion based on this error.
 
 The gateway intentionally strips `_siconnectOperationKey` before native capability validation. Stored native arguments can remain `{}` while the gateway/device request identity and idempotency key correctly deduplicate. `device_capabilities` is not the MCP tool-schema endpoint. Use fresh `tools/list` and original device request evidence when a client describes stale schemas or incorrectly calls expected stripping a failure.
 

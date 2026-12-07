@@ -1,5 +1,23 @@
 # Performance and resource evidence
 
+## December 6 startup admission and request paths
+
+Builds 35 and 37 were measured on the Fold on the same boot, in place, awake, on USB power. The owner UI process was killed with `kill -9` and relaunched. Times are from Android’s process start (`Process.getStartElapsedRealtime`) to the phone logging the gateway’s acknowledgement. Each build was measured three times.
+
+| Build | Gateway acknowledgement after process start |
+| --- | --- |
+| 35 | 2080, 1857, 1567 ms |
+| 37 | 1036, 993, 853 ms |
+
+On build 37, startup admission (database, identities, screen ownership, backend, executions) was ready at 227 and 232 ms. Restoration finished 13 ms later. The database stage took 31–58 ms. The rest of the interval is network and socket setup. Three runs establish direction, not a distribution.
+
+Request-path changes in build 37:
+
+- **Reminders.** Restoration reads only actionable reminders, in pages of 64. With 4,000 retained terminal rows and six live rows, it decoded six. A per-agent history page decodes only its rows. Its query uses `reminders_agent_history` without a temporary sort (checked with `EXPLAIN QUERY PLAN` on the device).
+- **Workflows.** A finished child request looks up its parent run by ID instead of decoding every active run. `skill_runs` updates no longer rewrite the unread `step_results` table. Scheduler completion skips rewriting unchanged JSON.
+- **Overview screens.** Home and Agents decode at most five waiting approvals per agent. With 40 waiting approvals per agent, the device test found that rows outside each agent’s oldest five were never read.
+- **Engine lock.** The global lock no longer covers provider availability probes. Two JVM tests stall a probe on a real thread. One shows another agent’s read and an owner cancellation completing meanwhile. The other shows a cancellation during the stall winning, with nothing executed.
+
 ## November 21 gateway discovery
 
 For the exported build 36 catalog (113 descriptors), the internal full catalog response serialized to **200,580 bytes**. The response for a matching revision serialized to **119 bytes**. A cold lookup followed by a matching lookup read the stored descriptors once. These are local UTF-8 JSON body sizes between the MCP Worker and its Durable Object. Production latency, traffic and billing remain unmeasured.
