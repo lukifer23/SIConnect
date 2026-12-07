@@ -108,7 +108,20 @@ Every `/invoke` failure names the attempt’s `requestId` and whether it reached
 
 Only attempts that were actually forwarded count toward the per-agent rate limit.
 
-A call that is still running after `RECEIPT_AFTER_MS` (default 25,000 ms) returns HTTP 202 to the Worker. The agent gets a non-error result: `state: RUNNING`, `receipt: true`, `executionDispatched: true` and a `requests_get` continuation. The Durable Object keeps tracking the call until the phone replies or the 130-second hard deadline passes. The SDK client's default 60-second timeout therefore never runs out first. Each tool result's `_meta["siconnect/timing"]` reports `phoneRoundTripMs` (Durable Object send to reply) and `workerMs` (the whole tool call). Timing stays outside the stored record, so an identical retry still returns an identical record.
+A forwarded call with no phone reply after `RECEIPT_AFTER_MS` (default 25,000 ms) returns HTTP 202 to the Worker. The agent gets a non-error receipt with `receipt: true`, `executionDispatched: true`, `forwardedAtMs`, `waitedMs` and a `requests_get` continuation. The receipt has no `state`; `observation` says what is known:
+
+| `observation` | What it establishes |
+| --- | --- |
+| `FORWARDED_AWAITING_PHONE_RESULT` | The gateway sent the call. It may not have arrived, may be running, or may already have finished. A lookup that finds nothing yet is not evidence that it never ran. |
+| `PHONE_RECORDED` | The phone reported durably recording it. `phoneState` and `phoneStateObservedAtMs` give the last state it reported. |
+
+`phoneProgressSupported` says whether this phone sends progress frames. Phones advertise `progressFrames` in `hello`, and the gateway echoes it in `hello_ack`. Each side sends or accepts frames only when both agree, so rolling upgrades in either order are safe. Progress frames for unknown or finished requests are ignored.
+
+The Durable Object keeps tracking the call until the phone replies or the 130-second hard deadline passes. Identical retries see `REQUEST_IN_FLIGHT` in the meantime, and the SDK client's default 60-second timeout never runs out first. A 504 after dispatch includes `lastPhoneState` when one was observed.
+
+Each tool result's `_meta["siconnect/timing"]` has three fields. `bridgeMs` is the Durable Object's time from `/invoke` to its reply. `phoneRoundTripMs` appears only when a phone reply was observed. `toolCallMs` runs from the start of the MCP tool callback. None is client-observed latency. Timing stays outside the stored record, so an identical retry still returns an identical record.
+
+Own-request lookups (`requests.get`, `requests.recent`, `requests.output`) have a separate lane: 2 in flight per agent and 4 per device. They are not counted against the 8-per-agent and 32-per-device limits, so the documented continuation works while ordinary calls fill them. A full lane returns `AGENT_BUSY` or `DEVICE_BUSY` with `observationLane: true`. Lookups still count toward the rate limit, and the phone still authenticates each one and checks ownership. When the phone's `requests.get` offers `view`, continuations add `view: "STATE"`, a compact projection that omits the result.
 
 `DEVICE_OFFLINE` also includes `failureLayer: TRANSPORT` and `backendAvailability: UNKNOWN`. It does not establish a stopped privileged daemon. Preserve prior operation identity and use the existing connection; do not re-pair agents or add a companion based on this error.
 

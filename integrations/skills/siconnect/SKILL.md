@@ -26,7 +26,7 @@ The `siconnect` MCP connection must be configured with its HTTPS endpoint and pr
 
 Discover the current tools and schemas from `siconnect`. Prefer a structured native capability when it covers the request. `shell_execute` remains available for owner-authorized general commands and real device UI interaction. Its result reports the actual backend identity, exit status, bounded stdout/stderr, timeout and cancellation state.
 
-Read `structuredContent` and retain the request ID. `state: RUNNING` with `receipt: true` means the phone accepted the call and is still working; follow its `continuation` (`requests_get` with the same ID) and never resubmit. `AWAITING_APPROVAL` means the operation has not run. After owner approval, retrieve that SAME request with `requests_get`; do not resubmit a mutation as a way to retrieve its result. `UNKNOWN_OUTCOME` requires verification before any retry. `requests_cancel` cancels only requests belonging to the authenticated agent.
+Read `structuredContent` and retain the request ID. `receipt: true` means the call was forwarded and its answer is taking a while. Read `observation`. `FORWARDED_AWAITING_PHONE_RESULT` means the gateway sent it and has no reply: it may not have arrived, may be running, or may already have finished. `PHONE_RECORDED` means the phone recorded it, and `phoneState` is the last state it reported. Tell the owner exactly that, not that it is running. Follow `continuation` (`requests_get` with the same ID, `view: "STATE"` when offered) and never resubmit. If the lookup finds nothing yet, look again later; that is not evidence it never ran. Older gateways label receipts `state: RUNNING`; treat that as `FORWARDED_AWAITING_PHONE_RESULT`. `AWAITING_APPROVAL` means the operation has not run. After owner approval, retrieve that SAME request with `requests_get`; do not resubmit a mutation as a way to retrieve its result. `UNKNOWN_OUTCOME` requires verification before any retry. `requests_cancel` cancels only requests belonging to the authenticated agent.
 
 If the live tool schema advertises `_siconnectOperationKey`, retain a unique key before a new mutation. Identical retries with that key address the original operation; changed capability/arguments conflict. Prefer `requests_get` once its request ID is known. Never generate a new key to recover a lost response, and never assume a gateway supports this field until discovery advertises it. The deployed gateway has live phone coverage for identical-key reads/writes, conflict rejection and original-record retrieval; full result-loss and restart acceptance remain separate.
 
@@ -43,19 +43,21 @@ Use these when discovery advertises them; each still follows the phone's grants 
 - `codex_execute` starts one noninteractive Codex run through `termux_execute`. It does not pair Codex with SIConnect tools. Read `outcome`:
   - `NOT_LAUNCHED`: a failed call; nothing ran.
   - `AWAITING_OWNER_APPROVAL`: follow `continuation`, which is `requests_get` on the child.
-  - `RUNNING`: follow `continuation`, which is `termux_result`.
+  - `CHILD_CREATED` or `ADMITTED_NOT_DISPATCHED`: nothing has been sent to Termux yet, but it may still be sent before `childDeadlineAtMs`. Follow `continuation` (`requests_get` on the child).
+  - `DISPATCHED_NO_CALLBACK`: SIConnect handed the command to Termux and no result has arrived. Termux reports no start, so it may be running, finished or never started. Follow `continuation`, which is `termux_result`.
+  - `RUNNING` (earlier builds): treat as `DISPATCHED_NO_CALLBACK`.
   - `PROCESS_EXITED`: the process exited 0, and the task's effects are unverified.
   - `PROCESS_FAILED` or `OUTCOME_UNKNOWN`: verify before any retry.
 
   `codexReportedTurn` repeats Codex's own final JSONL event. It is Codex's report, not verification.
 - `headless_open`, `headless_status`, `headless_click`, `headless_set_text`, `headless_scroll` and `headless_close` drive an app on a private display without using the owner's screen. Each needs a per-app allowance from the owner.
-- `requests_get`, `requests_recent`, `requests_output` and `requests_cancel` read or cancel this agent's own requests.
+- `requests_get`, `requests_recent`, `requests_output` and `requests_cancel` read or cancel this agent's own requests. Poll with `requests_get` and `view: "STATE"`: it returns state, `terminal`, outcome, deadlines and errors without the result, and names the original request, not the lookup's own ID. Fetch the full record once, when it is terminal. Lookups have their own small allowance, so they work even when this agent has 8 calls in flight.
 - `system_recovery_status` reports what is actually bound and connected, as opposed to merely saved. Its `agent` section shows your own grant, expiry, shared-screen permission, automatic level and waiting approvals. `issues` names the reason a tool is unavailable, for example `WIRELESS_DEBUGGING_OFF` or `PHONE_LOCKED`. Check it before retrying something that failed for an access reason.
 
 Errors that mean "stop and report", not "retry differently":
 - `AGENT_REVOKED`: the owner revoked this agent.
-- `AGENT_BUSY`: this agent already has 8 calls in flight.
-- `APPROVAL_QUEUE_FULL`: this agent already has 20 actions waiting for the owner. Nothing ran; wait, or cancel some of your own with `requests_cancel`.
+- `AGENT_BUSY`: this agent already has 8 calls in flight. Nothing was forwarded. You can still follow earlier calls with `requests_get` (`view: "STATE"`) or `requests_recent`. With `observationLane: true`, two of your lookups are already in flight; wait for one.
+- `APPROVAL_QUEUE_FULL`: this agent already has 20 actions waiting for the owner. Nothing ran and the owner was not notified. Follow the error message: it offers `requests_cancel` only when you may cancel without approval. Otherwise wait for the owner's review or for each request's `approvalExpiresAtMs`.
 
 When a gateway error includes `executionDispatched: false` with `safeToRetry: true`, the call never reached the phone and may be retried unchanged. `executionDispatched: true` with `outcome: UNKNOWN` means it may have run: use the returned `recovery` (`requests_get`), never resubmit. Older gateways omit these fields; then treat the outcome as unknown.
 - `UNSAFE_COMMAND_INTERPOLATION`: a workflow tried to feed earlier output into a command.

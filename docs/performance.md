@@ -1,5 +1,16 @@
 # Performance and resource evidence
 
+## December 6 status polling on a large result (build 39)
+
+This was measured on the Fold's SQLite through a real engine in a disposable database (`RequestLookupDeviceTest`). The stored record was 161,437 bytes: a Unicode file-read result. Each lookup is its own stored request.
+
+| 20 polls | Bytes stored by the lookups | Database file growth | Reply |
+| --- | --- | --- | --- |
+| `requests_get` `view: "STATE"` | 30,120 | +53,248 | about 440 characters |
+| `requests_get` `view: "FULL"` | 3,250,040 | +3,293,184 | the full record each time |
+
+The STATE view reads indexed columns, plus a few small fields that SQLite extracts from the stored JSON. The result never enters the app or the lookup's record. Poll with STATE, and read the full record once it is terminal.
+
 ## December 6 startup admission and request paths
 
 Builds 35 and 37 were measured on the Fold on the same boot, in place, awake, on USB power. The owner UI process was killed with `kill -9` and relaunched. Times are from Android’s process start (`Process.getStartElapsedRealtime`) to the phone logging the gateway’s acknowledgement. Each build was measured three times.

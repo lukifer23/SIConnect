@@ -28,6 +28,24 @@ The no-approval/sandbox settings express the authorized workflow's Codex access;
 
 The response exposes the exact `executionId`/child state and any retained native result. `awaitingApproval=true` is a real pending child, not successful execution. Use `termux.result` with that same ID for late completion; never resubmit an uncertain run. Waiting is bounded to at most 120 seconds and does not guarantee the subprocess stopped. JSONL events and stdout/stderr are bounded to 32,768 bytes per stream; inspect truncation and native errors. A native exit, callback or `turn.completed` event is not independent proof of all requested file/app/network effects; `taskOutcomeVerified` remains false.
 
+### What a launch receipt establishes (build 39)
+
+`outcome` names only evidence SIConnect holds. It draws on three sources: the child request's state, the Termux journal's dispatch record (set just before Android is asked to start the Termux service) and Termux's result callback. Termux reports no process start, so no phase claims that Codex is running.
+
+| `outcome` | Evidence |
+| --- | --- |
+| `NOT_LAUNCHED` | Child denied, expired, cancelled or rejected, and the journal shows no dispatch. Nothing ran. |
+| `AWAITING_OWNER_APPROVAL` | Child waiting for the owner. Nothing sent. |
+| `CHILD_CREATED` | Child exists and is still being checked. Nothing sent yet. |
+| `ADMITTED_NOT_DISPATCHED` | Child allowed; the journal shows no dispatch yet. It may still be sent before `childDeadlineAtMs`. |
+| `DISPATCHED_NO_CALLBACK` | Handed to Termux, no callback. It may be running, finished or never started. This holds even if the child was later cancelled or expired, because Termux has no stop contract. |
+| `PROCESS_EXITED` / `PROCESS_FAILED` | Termux's callback reported exit 0 / non-zero or an execution error. Task effects stay unverified. |
+| `OUTCOME_UNKNOWN` | Child ended without evidence that settles it. |
+
+Receipts also carry `dispatchAttempted`, `callbackReceived` and `processStartObserved: false`. Stored `RUNNING` outcomes from earlier builds appear in Activity as "Launch receipt · no result seen".
+
+On December 6, `CodexLaunchDeviceTest` sent one bounded do-nothing prompt through the `nodeEntrypoint` route in a disposable workspace. The parent reported `DISPATCHED_NO_CALLBACK` correctly, but no callback arrived within 4.5 minutes. On this phone the direct-Node route has failed before on DNS/TLS (see below), so rerun it with `androidCompatibilityLauncher` before drawing conclusions.
+
 ### Codex execution is separate from phone MCP access
 
 The inspected phone Codex MCP configuration contained **zero servers**. Launching Codex natively therefore does not establish a Codex-to-SIConnect phone connection. `codex.execute` reports `phoneControlConnectionVerified=false`; it does not pair a client, reuse another bot's credential or configure an MCP server. Existing ChatGPT/Grok connections remain separate identities. Any later Codex phone-control setup must use an explicit real connection and verify its own discovery/execution. A real model request and shell command now pass using the explicit full-access compatibility route. The separate phone-control connection remains **PENDING**; creating its dedicated identity requires genuine owner authentication in SIConnect’s Agents → Pair agent flow.

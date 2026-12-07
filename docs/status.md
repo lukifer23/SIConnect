@@ -6,14 +6,32 @@ Updated December 6, 2026. This is the single current status page. Dated reports 
 
 | Item | Value |
 | --- | --- |
-| Android source build | **0.6.0-dev.30 / versionCode 38**, installed in place on the Fold on December 6 with the existing debug signer. |
+| Android source build | **0.6.0-dev.31 / versionCode 39**, installed in place on the Fold on December 6 (package `dev.siconnect.app`, debug signer SHA-256 `86779d24…5f9346` matched, serial checked). |
 | Main SQLite schema | **17** (adds a per-agent reminder history index and a request `outcome` projection); Termux journal **1**; Clock journal **1** |
 | Phone capabilities | **113** registered descriptors (host contract test and installed registry on build 37) |
-| Gateway | Worker version `7b8f5943-0adb-4451-9ac4-59e5740c9600` deployed December 6 with the owner’s approval (`wrangler deploy --keep-vars`). Previous version `fe3d1b13-dc85-4df9-937f-76e7893e6ff4`. Health, OAuth discovery and the MCP 401 challenge were checked after deployment. |
+| Gateway | Deployed: Worker version `7b8f5943-0adb-4451-9ac4-59e5740c9600` (December 6, owner-approved, `wrangler deploy --keep-vars`). Previous version `fe3d1b13-dc85-4df9-937f-76e7893e6ff4`. **The receipt and observation-lane changes below are in source and tested locally, not deployed.** Deployment waits for the owner. Build 39 works with both: it advertises progress frames and the STATE view, and an older Worker ignores both. |
+
+Build 39 and the current gateway source add:
+
+- **Receipts say only what was observed.** After `RECEIPT_AFTER_MS` (25 s) a forwarded call returns a non-error receipt with `observation`:
+  - `FORWARDED_AWAITING_PHONE_RESULT`: the gateway sent it and has no reply. It may not have arrived, may be running, or may have finished.
+  - `PHONE_RECORDED`: the phone reported durably recording it. `phoneState` is the last state it reported (`RECEIVED`, `VALIDATED`, `APPROVED`, `EXECUTING` or `VERIFYING`).
+
+  Receipts no longer carry a `state` field. A lookup that does not find the request yet is not evidence that it never ran. Progress frames are negotiated in `hello`/`hello_ack`, so an older phone or Worker keeps working unchanged.
+- **Timing that means what it says.** `_meta["siconnect/timing"]` reports:
+  - `bridgeMs`: the Durable Object's time from `/invoke` to its reply.
+  - `phoneRoundTripMs`: only when a phone reply was actually observed.
+  - `toolCallMs`: from the start of the MCP tool callback.
+
+  None of these is the client's own latency. Timing stays outside the stored record.
+- **Following held work at capacity.** Own-request lookups (`requests_get`, `requests_recent`, `requests_output`) have their own small lane: 2 per agent and 4 per device. They work while ordinary calls fill the 8-per-agent and 32-per-device caps. Each lookup is still authenticated, ownership-checked by the phone and rate-limited. It is its own request and never resends, adopts or runs the request it inspects.
+- **A compact state view.** `requests_get` takes `view: "STATE"` and returns the original's state, terminal flag, outcome, approval deadline, error, verification and record size, without the result. Gateway continuations use it when the phone's catalog offers it. `view: "FULL"` (the default) and `requests_output` chunks are unchanged.
+- **The approval cap holds under concurrency.** The count of waiting approvals and the winning transition commit in one transaction. The owner is notified only for a committed waiting request. The refusal now offers `requests_cancel` only when the agent may run it without approval; a default paired agent may not, because cancelling is low-impact.
+- **Codex launch phases come from evidence.** A pending child no longer claims a running process. Phases are `CHILD_CREATED`, `ADMITTED_NOT_DISPATCHED` and `DISPATCHED_NO_CALLBACK` (the Termux journal shows a dispatch with no callback), plus the existing `NOT_LAUNCHED`, `AWAITING_OWNER_APPROVAL`, `PROCESS_EXITED`, `PROCESS_FAILED` and `OUTCOME_UNKNOWN`. A child cancelled or expired after dispatch is reported as dispatched, not as not launched. Results add `dispatchAttempted`, `callbackReceived`, `processStartObserved: false` and `childDeadlineAtMs`. Activity shows stored `RUNNING` outcomes from earlier builds as "Launch receipt · no result seen".
 
 Build 38 and the deployed Worker add:
 
-- **Long work no longer looks like a failure.** The MCP SDK client gives up after 60 s by default, but the gateway used to wait up to 130 s. A tool call still running after 25 s now returns a non-error `RUNNING` receipt with the request ID and a `requests_get` continuation. The phone keeps working, and identical retries still see `REQUEST_IN_FLIGHT`.
+- **Long work no longer looks like a failure.** The MCP SDK client gives up after 60 s by default, but the gateway used to wait up to 130 s. A tool call with no reply after 25 s now returns a non-error receipt with the request ID and a `requests_get` continuation. The deployed Worker labels it `state: RUNNING`, which overstates what it observed; build 39's gateway source replaces that label (above). Identical retries still see `REQUEST_IN_FLIGHT`.
 - **Timing per call.** Each tool result carries `_meta["siconnect/timing"]` with the gateway-to-phone round trip and total Worker time. The phone already logs its own dispatch, invocation and serialization times per request.
 - **A cap on waiting approvals.** One agent can hold at most 20 waiting approvals. Further requests needing approval are refused with `APPROVAL_QUEUE_FULL` before any prompt.
 - **Agent readiness.** `system_recovery_status` now also reports the calling agent's own grant, expiry, shared-screen permission, automatic level, waiting approvals and the phone lock state. It names `WIRELESS_DEBUGGING_OFF` when that is why the backend is down.
@@ -28,7 +46,7 @@ Build 37 is a daily-driver reliability pass:
 - **`codex.execute` launch outcomes.** The result reports an explicit `outcome`:
   - `NOT_LAUNCHED`: a denied or rejected child is a failure with nothing run.
   - `AWAITING_OWNER_APPROVAL`
-  - `RUNNING`
+  - `RUNNING` (replaced in build 39 by phases based on dispatch and callback evidence)
   - `PROCESS_FAILED`
   - `PROCESS_EXITED`: task effects are unverified.
   - `OUTCOME_UNKNOWN`
@@ -71,6 +89,9 @@ The named Cloudflare Tunnel **SIConnect** showed **Healthy** with **No routes**.
 | Python tools | 13 pass |
 | Gateway (local SDK v1/v2 protocol, test-only device peer) | 36 pass with the exported Android catalog |
 | Lint | 0 errors, 97 warnings; release debug isolation passes |
+| Physical, code 39 | Installed in place (package, version 38→39, signer and serial checked). `RequestLookupDeviceTest` and `ApprovalQueueDeviceTest` pass on the phone's SQLite in disposable databases. On a 161 KB stored result, 20 `STATE` polls stored 30 KB and grew the file by 53 KB; 20 `FULL` polls stored 3.25 MB (+3.29 MB). A `STATE` reply is about 440 characters. With 19 waiting and 8 simultaneous requests, exactly one more waited and seven were refused, with no prompt and no execution. `CodexPolicyDeviceTest` passes. `CodexLaunchDeviceTest` sent one bounded Codex prompt to Termux in a disposable workspace. The parent correctly reported `DISPATCHED_NO_CALLBACK`, but Termux returned no result within 4.5 minutes, so the test failed; the cause inside Termux is not yet known. |
+| Gateway source, December 6 | 39 local protocol tests pass, including the real exported catalog (the catalog test executed). They cover: a withheld reply after completion reported as forwarded and resolving to one write; progress frames making a receipt `PHONE_RECORDED`; socket replacement keeping one action; and four agents filling the device cap while the held agent and an idle agent still look up state, with the lane bounded and nothing re-run. |
+| Core and app JVM, code 39 | Core 99 tests, app 166 tests. They include a concurrency regression that fails when the cap check moves outside the transaction. |
 | Physical, code 38 | Installed in place (signer matched). The recovery notice was posted once with Wireless debugging off, and it stayed single across an instrumentation restart. `RecoveryCenterDeviceTest` (including the new agent-readiness case) and `CountdownDeviceTest` (now approving through the owner path): 7 pass. |
 | Gateway, December 6 | 36 local protocol tests pass, including a `RUNNING` receipt after the configured window, a retry seeing the call still in flight, the late phone reply releasing the slot, and timing kept out of the stored record. The shipped catalog of 113 descriptors is 201,590 bytes. |
 | Physical, code 37 | Installed in place on the Fold (signer SHA-256 matched before install; data preserved). Process start to gateway acknowledgement: 1036, 993 and 853 ms, against 2080, 1857 and 1567 ms for build 35 on the same boot. Startup admission was ready about 230 ms after process start. Instrumentation on disposable databases and disposable agents: reminder paging and query plans over 4,000 retained rows; the schema 16→17 upgrade; bounded waiting approvals; the Codex child-policy cases; legacy upgrades; proposals; retention; discovery; and per-input catalog classification. The Accessibility service stayed bound. |
@@ -111,11 +132,11 @@ Run these on the physical phone with the existing signer. Do not reset data, bro
   - `RuntimeDeviceTest`’s three shell cases need the bundled backend authorized for this boot.
   - `ClockNativeDeviceTest` needs the owner’s coordination for a real Clock timer.
   - `HealthAlertDeviceTest`’s battery case needs the phone unplugged and at 98% or below; it was at 100% on USB.
-- **Hosted checks of the December 6 Worker.** Call through Dot and Grok to confirm the phone answers on the new version. The phone logged no disconnect during the deploy. Check a `RUNNING` receipt with a real long call, and the `executionDispatched`/`safeToRetry` replies.
+- **Gateway deployment (owner decision).** Deploy the receipt and observation-lane source, then call through Dot and Grok. Each needs a fresh authorized read with its own matching phone record, a real long call showing `observation`, and a lookup at capacity.
 - **Backend recovery after reboot.** Turn on Wireless debugging from the build 38 notice, then confirm the backend reconnects without pairing again.
 - **Build-27 items still pending:**
   - `messages.recent` limits and cleanup.
-  - `codex.execute` with a real bounded request.
+  - `codex.execute` with a real bounded request: dispatched on build 39, but Termux sent no callback in 4.5 minutes. Check Codex sign-in and network inside Termux, then rerun `CodexLaunchDeviceTest`.
   - Recovery-center observations through recreation.
 - **Connectivity and recovery.** Reproduce these transitions while preserving original request IDs and checking stored outcomes:
   - network loss and return, captive portal, deep Doze and a change of network across reboot;
